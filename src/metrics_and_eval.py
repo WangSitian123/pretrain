@@ -113,7 +113,7 @@ def _warn_nonfinite_metric_dims(
         )
 
         if r_aggregation == "per_subject_mean":
-            subject_parts: List[str] = []
+            culprit_subject_parts: List[str] = []
             for one_subject_id in torch.unique(sub_id, sorted=True):
                 subject_mask = sub_id == one_subject_id
                 y_true_sub = y_true_dim[subject_mask]
@@ -129,12 +129,13 @@ def _warn_nonfinite_metric_dims(
                 r_sub = cov_sub / std_prod_sub if std_prod_sub != 0.0 else float("nan")
                 y_true_sub_var = float(torch.var(y_true_sub, unbiased=False).item())
                 y_pred_sub_var = float(torch.var(y_pred_sub, unbiased=False).item())
-                subject_parts.append(
-                    f"sub{int(one_subject_id.item())}(y_true_var={y_true_sub_var:.6g}, "
-                    f"y_pred_var={y_pred_sub_var:.6g}, cov={cov_sub:.6g}, "
-                    f"std_prod={std_prod_sub:.6g}, r={r_sub:.6g})"
-                )
-            detail = f"{detail}, subject_details={subject_parts}"
+                if not torch.isfinite(torch.tensor(r_sub)):
+                    culprit_subject_parts.append(
+                        f"sub{int(one_subject_id.item())}"
+                        f"(y_true_var={y_true_sub_var:.6g}, y_pred_var={y_pred_sub_var:.6g}, "
+                        f"std_prod={std_prod_sub:.6g}, r={r_sub})"
+                    )
+            detail = f"{detail}, culprit_subjects={culprit_subject_parts}"
 
         details.append(f"{detail})")
     warnings.warn(
