@@ -1,0 +1,74 @@
+data:
+  h5_dir: "/mnt/dataset1/sitian/EEG_data/Data_processed" # "/tmp/wst/eeg_cache"
+  h5_glob: "sub_*_de.h5"
+  normalize_by_subject: true
+
+split:
+  strategy: "within_subject" # "within_subject" / "cross_subject"
+  split_mode: "train_val_test" # "train_val" / "train_val_test"
+  train_ratio: 0.6
+  val_ratio: 0.2
+  test_ratio: 0.2
+  seed: 20260324
+  leave_subject_ids: "all" # "all" 或原始被试 ID 列表，例如 [3] / [1, 3, 7]
+
+model:
+  d_model: 128
+  condition_dim: 32
+  projection_hidden: 256
+  D_z: 128 # 64 / 128
+  dropout: 0.05
+  regression_hidden: 256
+  regression_out_dim: 11
+  use_subject_stratified_norm: true
+
+loss:
+  use_contrastive: true # true: contrastive_loss + reg_weight * reg_loss / false: only MSE regression loss
+  tau: 0.07
+  neg_ratio: 0.3
+  reg_type: "mse" # 当前支持 "mse"
+  reg_weight: 1.0 # total_loss = contrastive_loss + reg_weight * reg_loss
+
+train:
+  device: "cuda:2" # cuda:X / cpu
+  batch_size: 64
+  num_workers: 4
+  pin_memory: true
+  lr: 0.0001
+  weight_decay: 0.0001
+  epochs: 100
+  ckpt_save_interval: 1
+  mode: "train" # "train" / "eval"
+  ckpt_dir: "/mnt/dataset2/sitian/code_dataset2/pretrain/ckpt/6l_7tf_norm" # train 保存到该目录，eval 从该目录读取 .pt
+
+val:
+  head: "both" # "distance" / "regression" / "both"
+  best_metric: "avg_r" # "avg_r" / "mae" / "rmse"
+  r_aggregation: "pooled" # "pooled" / "per_subject_mean"
+  batch_size: 256
+  num_workers: 4
+  pin_memory: true
+
+visualization:
+  cache_dir: "/mnt/dataset2/sitian/code_dataset2/pretrain/vis/cache"
+  heatmap:
+    enabled: true
+    save_interval: 20
+    mark_subjects: true
+    subject_bar_palette: "tab20"
+    subject_bar_thickness: 0.02
+    subject_bar_pad: 0.01
+    output_dir: "/mnt/dataset2/sitian/code_dataset2/pretrain/vis/dis_hmap"
+    max_samples: 512
+    sampling: "stratified_by_trial" # "stratified_by_trial" 按 trial 分层抽样 / "random"
+    use_cache: true
+    cache_file: "" # 为空时默认使用 visualization.cache_dir/{ckpt_dir名}_epoch_{epoch}_dist_cache.npz
+    cmap: "viridis"
+    dpi: 300
+  metric_curve:
+    enabled: true
+    output_dir: "/mnt/dataset2/sitian/code_dataset2/pretrain/vis/metric_curve"
+    use_cache: true
+    dpi: 300
+    plot_avg_regression_curve: true
+    plot_per_dim_regression_curve: true
