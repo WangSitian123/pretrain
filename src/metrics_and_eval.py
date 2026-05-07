@@ -76,14 +76,31 @@ def _warn_invalid_dims(metric_name: str, invalid_mask: torch.Tensor) -> None:
     )
 
 
-def _warn_nonfinite_metric_dims(metric_name: str, nonfinite_mask: torch.Tensor) -> None:
+def _warn_nonfinite_metric_dims(
+    metric_name: str,
+    nonfinite_mask: torch.Tensor,
+    y_true: torch.Tensor,
+    y_pred: torch.Tensor,
+) -> None:
     nonfinite_indices = torch.nonzero(nonfinite_mask, as_tuple=False).flatten().tolist()
     if not nonfinite_indices:
         return
-    nonfinite_names = [EMOTION_DIM_NAMES[idx] for idx in nonfinite_indices]
+    details: List[str] = []
+    for idx in nonfinite_indices:
+        y_true_dim = y_true[:, idx]
+        y_pred_dim = y_pred[:, idx]
+        y_true_var = float(torch.var(y_true_dim, unbiased=False).item())
+        y_pred_var = float(torch.var(y_pred_dim, unbiased=False).item())
+        y_pred_has_nan = bool(torch.isnan(y_pred_dim).any().item())
+        y_pred_has_inf = bool(torch.isinf(y_pred_dim).any().item())
+        details.append(
+            f"{EMOTION_DIM_NAMES[idx]}(idx={idx}, "
+            f"y_true_var={y_true_var:.6g}, y_pred_var={y_pred_var:.6g}, "
+            f"y_pred_has_nan={y_pred_has_nan}, y_pred_has_inf={y_pred_has_inf})"
+        )
     warnings.warn(
         f"[Eval] non-finite {metric_name} dimensions: "
-        f"indices={nonfinite_indices}, names={nonfinite_names}",
+        f"indices={nonfinite_indices}, details={details}",
         stacklevel=2,
     )
 
@@ -174,7 +191,7 @@ def compute_regression_metrics_from_outputs(
     invalid_r_mask = ~valid_y_true_r_mask
     _warn_invalid_dims("pearson_r", invalid_r_mask)
     nonfinite_r_mask = valid_y_true_r_mask & (~torch.isfinite(r_per_dim))
-    _warn_nonfinite_metric_dims("pearson_r", nonfinite_r_mask)
+    _warn_nonfinite_metric_dims("pearson_r", nonfinite_r_mask, y_true, y_pred)
     valid_r_mask = valid_y_true_r_mask & torch.isfinite(r_per_dim)
     r_per_dim = r_per_dim.clone()
     r_per_dim[~valid_r_mask] = float("nan")
