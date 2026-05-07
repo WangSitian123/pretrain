@@ -76,6 +76,18 @@ def _warn_invalid_dims(metric_name: str, invalid_mask: torch.Tensor) -> None:
     )
 
 
+def _warn_nonfinite_metric_dims(metric_name: str, nonfinite_mask: torch.Tensor) -> None:
+    nonfinite_indices = torch.nonzero(nonfinite_mask, as_tuple=False).flatten().tolist()
+    if not nonfinite_indices:
+        return
+    nonfinite_names = [EMOTION_DIM_NAMES[idx] for idx in nonfinite_indices]
+    warnings.warn(
+        f"[Eval] non-finite {metric_name} dimensions: "
+        f"indices={nonfinite_indices}, names={nonfinite_names}",
+        stacklevel=2,
+    )
+
+
 def _warn_undefined_aggregate(metric_name: str) -> None:
     warnings.warn(
         f"[Eval] aggregate {metric_name} is undefined because there are no valid dimensions.",
@@ -157,11 +169,15 @@ def compute_regression_metrics_from_outputs(
         raise ValueError(f"Unsupported val.r_aggregation: {r_aggregation}")
 
     y_true_centered = y_true - y_mean
-    valid_r_mask = torch.isfinite(torch.sum(y_true_centered ** 2, dim=0)) & (torch.sum(y_true_centered ** 2, dim=0) > 0)
-    invalid_r_mask = ~valid_r_mask
+    y_true_energy = torch.sum(y_true_centered ** 2, dim=0)
+    valid_y_true_r_mask = torch.isfinite(y_true_energy) & (y_true_energy > 0)
+    invalid_r_mask = ~valid_y_true_r_mask
     _warn_invalid_dims("pearson_r", invalid_r_mask)
+    nonfinite_r_mask = valid_y_true_r_mask & (~torch.isfinite(r_per_dim))
+    _warn_nonfinite_metric_dims("pearson_r", nonfinite_r_mask)
+    valid_r_mask = valid_y_true_r_mask & torch.isfinite(r_per_dim)
     r_per_dim = r_per_dim.clone()
-    r_per_dim[invalid_r_mask] = float("nan")
+    r_per_dim[~valid_r_mask] = float("nan")
 
     avg_r = _masked_mean(r_per_dim, valid_r_mask, "avg_r")
     avg_r2 = _masked_mean(r2_per_dim, valid_r2_mask, "avg_r2")
@@ -169,8 +185,10 @@ def compute_regression_metrics_from_outputs(
 
     invalid_r_dim_indices = torch.nonzero(invalid_r_mask, as_tuple=False).flatten().tolist()
     invalid_r2_dim_indices = torch.nonzero(invalid_r2_mask, as_tuple=False).flatten().tolist()
+    invalid_pearson_dim_indices = torch.nonzero(nonfinite_r_mask, as_tuple=False).flatten().tolist()
     invalid_r_dim_names = [EMOTION_DIM_NAMES[idx] for idx in invalid_r_dim_indices]
     invalid_r2_dim_names = [EMOTION_DIM_NAMES[idx] for idx in invalid_r2_dim_indices]
+    invalid_pearson_dim_names = [EMOTION_DIM_NAMES[idx] for idx in invalid_pearson_dim_indices]
 
     return {
         "mse": float(mse.item()),
@@ -186,10 +204,13 @@ def compute_regression_metrics_from_outputs(
         "valid_r2_mask": valid_r2_mask.detach().to(torch.bool).cpu(),
         "invalid_r_dim_indices": invalid_r_dim_indices,
         "invalid_r2_dim_indices": invalid_r2_dim_indices,
+        "invalid_pearson_dim_indices": invalid_pearson_dim_indices,
         "invalid_r_dim_names": invalid_r_dim_names,
         "invalid_r2_dim_names": invalid_r2_dim_names,
+        "invalid_pearson_dim_names": invalid_pearson_dim_names,
         "num_valid_r_dims": int(valid_r_mask.sum().item()),
         "num_valid_r2_dims": int(valid_r2_mask.sum().item()),
+        "num_finite_r_dims": int(valid_r_mask.sum().item()),
     }
 
 

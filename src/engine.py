@@ -521,8 +521,8 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
             device=device,
             r_aggregation=r_aggregation,
         )
-        train_max_dim_name = EMOTION_DIM_NAMES[train_max_dim_idx]
-        val_max_dim_name = EMOTION_DIM_NAMES[val_max_dim_idx]
+        train_max_dim_name = _resolve_dim_name(train_max_dim_idx)
+        val_max_dim_name = _resolve_dim_name(val_max_dim_idx)
         print(
             f"Untrained model baseline | train_mse={train_mse:.6f} | train_mae={train_mae:.6f} "
             f"| train_r2={train_r2:.6f} "
