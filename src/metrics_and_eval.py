@@ -81,6 +81,8 @@ def _warn_nonfinite_metric_dims(
     nonfinite_mask: torch.Tensor,
     y_true: torch.Tensor,
     y_pred: torch.Tensor,
+    sub_id: torch.Tensor,
+    r_aggregation: str,
 ) -> None:
     nonfinite_indices = torch.nonzero(nonfinite_mask, as_tuple=False).flatten().tolist()
     if not nonfinite_indices:
@@ -93,11 +95,48 @@ def _warn_nonfinite_metric_dims(
         y_pred_var = float(torch.var(y_pred_dim, unbiased=False).item())
         y_pred_has_nan = bool(torch.isnan(y_pred_dim).any().item())
         y_pred_has_inf = bool(torch.isinf(y_pred_dim).any().item())
-        details.append(
-            f"{EMOTION_DIM_NAMES[idx]}(idx={idx}, "
-            f"y_true_var={y_true_var:.6g}, y_pred_var={y_pred_var:.6g}, "
-            f"y_pred_has_nan={y_pred_has_nan}, y_pred_has_inf={y_pred_has_inf})"
+        y_true_centered = y_true_dim - torch.mean(y_true_dim)
+        y_pred_centered = y_pred_dim - torch.mean(y_pred_dim)
+        cov = float(torch.sum(y_true_centered * y_pred_centered).item())
+        std_prod = float(
+            torch.sqrt(
+                torch.sum(y_true_centered ** 2) * torch.sum(y_pred_centered ** 2)
+            ).item()
         )
+
+        detail = (
+            f"{EMOTION_DIM_NAMES[idx]}(idx={idx}, "
+            f"agg={r_aggregation}, "
+            f"y_true_var={y_true_var:.6g}, y_pred_var={y_pred_var:.6g}, "
+            f"cov={cov:.6g}, std_prod={std_prod:.6g}, "
+            f"y_pred_has_nan={y_pred_has_nan}, y_pred_has_inf={y_pred_has_inf}"
+        )
+
+        if r_aggregation == "per_subject_mean":
+            subject_parts: List[str] = []
+            for one_subject_id in torch.unique(sub_id, sorted=True):
+                subject_mask = sub_id == one_subject_id
+                y_true_sub = y_true_dim[subject_mask]
+                y_pred_sub = y_pred_dim[subject_mask]
+                y_true_sub_centered = y_true_sub - torch.mean(y_true_sub)
+                y_pred_sub_centered = y_pred_sub - torch.mean(y_pred_sub)
+                cov_sub = float(torch.sum(y_true_sub_centered * y_pred_sub_centered).item())
+                std_prod_sub = float(
+                    torch.sqrt(
+                        torch.sum(y_true_sub_centered ** 2) * torch.sum(y_pred_sub_centered ** 2)
+                    ).item()
+                )
+                r_sub = cov_sub / std_prod_sub if std_prod_sub != 0.0 else float("nan")
+                y_true_sub_var = float(torch.var(y_true_sub, unbiased=False).item())
+                y_pred_sub_var = float(torch.var(y_pred_sub, unbiased=False).item())
+                subject_parts.append(
+                    f"sub{int(one_subject_id.item())}(y_true_var={y_true_sub_var:.6g}, "
+                    f"y_pred_var={y_pred_sub_var:.6g}, cov={cov_sub:.6g}, "
+                    f"std_prod={std_prod_sub:.6g}, r={r_sub:.6g})"
+                )
+            detail = f"{detail}, subject_details={subject_parts}"
+
+        details.append(f"{detail})")
     warnings.warn(
         f"[Eval] non-finite {metric_name} dimensions: "
         f"indices={nonfinite_indices}, details={details}",
@@ -191,7 +230,7 @@ def compute_regression_metrics_from_outputs(
     invalid_r_mask = ~valid_y_true_r_mask
     _warn_invalid_dims("pearson_r", invalid_r_mask)
     nonfinite_r_mask = valid_y_true_r_mask & (~torch.isfinite(r_per_dim))
-    _warn_nonfinite_metric_dims("pearson_r", nonfinite_r_mask, y_true, y_pred)
+    _warn_nonfinite_metric_dims("pearson_r", nonfinite_r_mask, y_true, y_pred, sub_id, r_aggregation)
     valid_r_mask = valid_y_true_r_mask & torch.isfinite(r_per_dim)
     r_per_dim = r_per_dim.clone()
     r_per_dim[~valid_r_mask] = float("nan")
