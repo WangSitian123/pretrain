@@ -138,10 +138,9 @@ def _warn_nonfinite_metric_dims(
             detail = f"{detail}, culprit_subjects={culprit_subject_parts}"
 
         details.append(f"{detail})")
-    warnings.warn(
+    print(
         f"[Eval] non-finite {metric_name} dimensions: "
-        f"indices={nonfinite_indices}, details={details}",
-        stacklevel=2,
+        f"indices={nonfinite_indices}, details={details}"
     )
 
 
