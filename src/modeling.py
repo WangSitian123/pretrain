@@ -1,5 +1,5 @@
 import math
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import torch
 import torch.nn as nn
@@ -72,6 +72,8 @@ class ConditionEmbeddings(nn.Module):
         super().__init__()
         self.subject_embed = nn.Embedding(n_subjects, cond_dim)
         self.day_embed = nn.Embedding(n_days, cond_dim)
+        self.shared_subject_embed = nn.Parameter(torch.randn(cond_dim) * 0.02)
+        self.shared_day_embed = nn.Parameter(torch.randn(cond_dim) * 0.02)
         self.subject_proj = nn.Linear(cond_dim, d_model)
         self.day_proj = nn.Linear(cond_dim, d_model)
 
@@ -80,6 +82,14 @@ class ConditionEmbeddings(nn.Module):
 
     def day_query(self, day_id: torch.Tensor) -> torch.Tensor:
         return self.day_proj(self.day_embed(day_id))
+
+    def shared_subject_query(self, batch_size: int) -> torch.Tensor:
+        query = self.subject_proj(self.shared_subject_embed.unsqueeze(0))
+        return query.expand(batch_size, -1)
+
+    def shared_day_query(self, batch_size: int) -> torch.Tensor:
+        query = self.day_proj(self.shared_day_embed.unsqueeze(0))
+        return query.expand(batch_size, -1)
 
 
 class SingleHeadConditionedCrossAttention(nn.Module):
@@ -91,10 +101,13 @@ class SingleHeadConditionedCrossAttention(nn.Module):
         self.o_proj = nn.Linear(d_model, d_model)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, cond_q: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
+    def forward(self, cond_q: Optional[torch.Tensor], tokens: torch.Tensor) -> torch.Tensor:
         bsz, tlen, d_model = tokens.shape
 
-        q = self.q_proj(cond_q).unsqueeze(1).expand(bsz, tlen, d_model)
+        if cond_q is None:
+            q = self.q_proj(tokens)
+        else:
+            q = self.q_proj(cond_q).unsqueeze(1).expand(bsz, tlen, d_model)
         k = self.k_proj(tokens)
         v = self.v_proj(tokens)
 
@@ -123,7 +136,12 @@ class ConditionedTransformerEncoder(nn.Module):
         self.norm5 = nn.LayerNorm(d_model)
         self.norm6 = nn.LayerNorm(d_model)
 
-    def forward(self, tokens: torch.Tensor, sub_q: torch.Tensor, day_q: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        sub_q: Optional[torch.Tensor],
+        day_q: Optional[torch.Tensor],
+    ) -> torch.Tensor:
         h1 = self.layer1(cond_q=sub_q, tokens=tokens)
         x1 = self.norm1(tokens + h1)
         h2 = self.layer2(cond_q=day_q, tokens=x1)
@@ -198,6 +216,7 @@ class SubjectDayConditionedContrastiveModel(nn.Module):
         dropout = cfg["model"]["dropout"]
         reg_hidden = cfg["model"].get("regression_hidden", proj_hidden)
         reg_out_dim = cfg["model"].get("regression_out_dim", 11)
+        self.condition_q_mode = str(cfg["model"].get("condition_q_mode", "subject_day_specific")).strip().lower()
         self.use_subject_stratified_norm = bool(cfg["model"].get("use_subject_stratified_norm", False))
 
         self.embed = EEGTokenEmbedding(d_model=d_model, n_channels=59, in_dim=5)
@@ -225,8 +244,15 @@ class SubjectDayConditionedContrastiveModel(nn.Module):
         compute_contrastive: bool = True,
     ) -> Dict[str, torch.Tensor]:
         input_tokens = self.embed(x)
-        sub_q = self.cond.subject_query(sub_id)
-        day_q = self.cond.day_query(day_id)
+        if self.condition_q_mode == "shared_subject_day":
+            sub_q: Optional[torch.Tensor] = self.cond.shared_subject_query(input_tokens.shape[0])
+            day_q: Optional[torch.Tensor] = self.cond.shared_day_query(input_tokens.shape[0])
+        elif self.condition_q_mode == "token_self":
+            sub_q = None
+            day_q = None
+        else:
+            sub_q = self.cond.subject_query(sub_id)
+            day_q = self.cond.day_query(day_id)
 
         backbone_tokens = self.encoder(tokens=input_tokens, sub_q=sub_q, day_q=day_q)
         if self.use_subject_stratified_norm:

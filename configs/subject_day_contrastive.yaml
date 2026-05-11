@@ -20,6 +20,7 @@ model:
   dropout: 0.05
   regression_hidden: 256
   regression_out_dim: 11
+  condition_q_mode: "subject_day_specific" # "subject_day_specific" / "shared_subject_day" / "token_self"
   use_subject_stratified_norm: true
 
 loss:
