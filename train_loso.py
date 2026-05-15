@@ -1,9 +1,25 @@
 import copy
 import os
+import sys
 from typing import Dict, List
 
 from src.data_pipeline import PreparedData, prepare_data_context
 from src.engine import load_config, run_training_from_config
+
+
+class TeeStream:
+    def __init__(self, *streams) -> None:
+        self.streams = streams
+
+    def write(self, data: str) -> int:
+        for stream in self.streams:
+            stream.write(data)
+            stream.flush()
+        return len(data)
+
+    def flush(self) -> None:
+        for stream in self.streams:
+            stream.flush()
 
 
 def append_fold_suffix(path: str, subject_id: int) -> str:
@@ -43,6 +59,12 @@ def get_loso_summary_path(base_cfg: Dict) -> str:
     vis_dir = os.path.dirname(os.path.normpath(metric_curve_dir))
     summary_dir = os.path.join(vis_dir, "metric")
     return os.path.join(summary_dir, f"{ckpt_tag}_train_loso_test_summary.txt")
+
+
+def get_terminal_log_path(base_cfg: Dict) -> str:
+    ckpt_dir = str(base_cfg["train"]["ckpt_dir"])
+    ckpt_tag = os.path.basename(os.path.normpath(ckpt_dir))
+    return os.path.join(os.path.dirname(__file__), "vis", "output", f"{ckpt_tag}.txt")
 
 
 def append_loso_summary(summary_path: str, subject_id: int, ckpt_dir: str, summary_lines: List[str]) -> None:
@@ -106,26 +128,37 @@ def main() -> None:
     data_context = prepare_data_context(base_cfg)
     subject_ids = resolve_loso_subject_ids(base_cfg, data_context)
     summary_path = get_loso_summary_path(base_cfg)
+    terminal_log_path = get_terminal_log_path(base_cfg)
     os.makedirs(os.path.dirname(summary_path), exist_ok=True)
+    os.makedirs(os.path.dirname(terminal_log_path), exist_ok=True)
     with open(summary_path, "w", encoding="utf-8"):
         pass
 
-    summary_metric_sets: List[Dict[str, float]] = []
-    for subject_id in subject_ids:
-        print(f"[LOSO] leave subject {subject_id}")
-        fold_cfg = build_fold_config(base_cfg, subject_id)
-        summary = run_training_from_config(fold_cfg, data_context=data_context)
-        summary_lines = summary["summary_lines"]
-        summary_metrics = summary["summary_metrics"]
-        summary_metric_sets.append(summary_metrics)
-        append_loso_summary(
-            summary_path=summary_path,
-            subject_id=subject_id,
-            ckpt_dir=str(fold_cfg["train"]["ckpt_dir"]),
-            summary_lines=summary_lines,
-        )
+    with open(terminal_log_path, "w", encoding="utf-8") as log_file:
+        original_stdout = sys.stdout
+        original_stderr = sys.stderr
+        sys.stdout = TeeStream(original_stdout, log_file)
+        sys.stderr = TeeStream(original_stderr, log_file)
+        try:
+            summary_metric_sets: List[Dict[str, float]] = []
+            for subject_id in subject_ids:
+                print(f"[LOSO] leave subject {subject_id}")
+                fold_cfg = build_fold_config(base_cfg, subject_id)
+                summary = run_training_from_config(fold_cfg, data_context=data_context)
+                summary_lines = summary["summary_lines"]
+                summary_metrics = summary["summary_metrics"]
+                summary_metric_sets.append(summary_metrics)
+                append_loso_summary(
+                    summary_path=summary_path,
+                    subject_id=subject_id,
+                    ckpt_dir=str(fold_cfg["train"]["ckpt_dir"]),
+                    summary_lines=summary_lines,
+                )
 
-    append_loso_average(summary_path, summary_metric_sets)
+            append_loso_average(summary_path, summary_metric_sets)
+        finally:
+            sys.stdout = original_stdout
+            sys.stderr = original_stderr
 
 
 if __name__ == "__main__":

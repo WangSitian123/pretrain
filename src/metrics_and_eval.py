@@ -1,5 +1,4 @@
 from typing import Any, Dict, List, Literal, Tuple, cast
-import warnings
 
 import torch
 import torch.nn as nn
@@ -64,15 +63,58 @@ def _compute_pearson_r_per_dim(
     return cov / std_prod
 
 
-def _warn_invalid_dims(metric_name: str, invalid_mask: torch.Tensor) -> None:
+def _find_subjects_with_invalid_y_true(
+    y_true: torch.Tensor,
+    invalid_mask: torch.Tensor,
+    sub_id: torch.Tensor,
+) -> Dict[int, List[str]]:
+    subject_map: Dict[int, List[str]] = {}
+    invalid_indices = torch.nonzero(invalid_mask, as_tuple=False).flatten().tolist()
+    for idx in invalid_indices:
+        culprit_subjects: List[str] = []
+        for one_subject_id in torch.unique(sub_id, sorted=True):
+            subject_mask = sub_id == one_subject_id
+            y_true_sub = y_true[subject_mask, idx]
+            y_true_sub_centered = y_true_sub - torch.mean(y_true_sub)
+            y_true_energy = torch.sum(y_true_sub_centered ** 2)
+            if (not torch.isfinite(y_true_energy)) or bool((y_true_energy <= 0).item()):
+                culprit_subjects.append(f"sub{int(one_subject_id.item())}")
+        subject_map[idx] = culprit_subjects
+    return subject_map
+
+
+def _print_grouped_eval_message(
+    title: str,
+    dim_to_subjects: Dict[int, List[str]],
+) -> None:
+    if not dim_to_subjects:
+        return
+    emotion_label = "情绪类别"
+    subject_label = "被试编号"
+    lines: List[str] = [title]
+    for dim_idx in sorted(dim_to_subjects):
+        lines.append(f"{emotion_label}: {EMOTION_DIM_NAMES[dim_idx]}")
+        subjects = dim_to_subjects[dim_idx]
+        if subjects:
+            lines.append(f"{subject_label}:")
+            for subject_name in subjects:
+                lines.append(f"  {subject_name}")
+    print("\n".join(lines))
+
+
+def _warn_invalid_dims(
+    metric_name: str,
+    invalid_mask: torch.Tensor,
+    y_true: torch.Tensor,
+    sub_id: torch.Tensor,
+) -> None:
     invalid_indices = torch.nonzero(invalid_mask, as_tuple=False).flatten().tolist()
     if not invalid_indices:
         return
-    invalid_names = [EMOTION_DIM_NAMES[idx] for idx in invalid_indices]
-    warnings.warn(
-        f"[Eval] invalid y_true dimensions for {metric_name}: "
-        f"indices={invalid_indices}, names={invalid_names}",
-        stacklevel=2,
+    dim_to_subjects = _find_subjects_with_invalid_y_true(y_true, invalid_mask, sub_id)
+    _print_grouped_eval_message(
+        f"[Eval] invalid y_true dimensions for {metric_name}",
+        dim_to_subjects,
     )
 
 
@@ -87,68 +129,35 @@ def _warn_nonfinite_metric_dims(
     nonfinite_indices = torch.nonzero(nonfinite_mask, as_tuple=False).flatten().tolist()
     if not nonfinite_indices:
         return
-    details: List[str] = []
+    dim_to_subjects: Dict[int, List[str]] = {}
     for idx in nonfinite_indices:
-        y_true_dim = y_true[:, idx]
-        y_pred_dim = y_pred[:, idx]
-        y_true_var = float(torch.var(y_true_dim, unbiased=False).item())
-        y_pred_var = float(torch.var(y_pred_dim, unbiased=False).item())
-        y_pred_has_nan = bool(torch.isnan(y_pred_dim).any().item())
-        y_pred_has_inf = bool(torch.isinf(y_pred_dim).any().item())
-        y_true_centered = y_true_dim - torch.mean(y_true_dim)
-        y_pred_centered = y_pred_dim - torch.mean(y_pred_dim)
-        cov = float(torch.sum(y_true_centered * y_pred_centered).item())
-        std_prod = float(
-            torch.sqrt(
-                torch.sum(y_true_centered ** 2) * torch.sum(y_pred_centered ** 2)
-            ).item()
-        )
-
-        detail = (
-            f"{EMOTION_DIM_NAMES[idx]}(idx={idx}, "
-            f"agg={r_aggregation}, "
-            f"y_true_var={y_true_var:.6g}, y_pred_var={y_pred_var:.6g}, "
-            f"cov={cov:.6g}, std_prod={std_prod:.6g}, "
-            f"y_pred_has_nan={y_pred_has_nan}, y_pred_has_inf={y_pred_has_inf}"
-        )
-
+        culprit_subjects: List[str] = []
         if r_aggregation == "per_subject_mean":
-            culprit_subject_parts: List[str] = []
             for one_subject_id in torch.unique(sub_id, sorted=True):
                 subject_mask = sub_id == one_subject_id
-                y_true_sub = y_true_dim[subject_mask]
-                y_pred_sub = y_pred_dim[subject_mask]
+                y_true_sub = y_true[subject_mask, idx]
+                y_pred_sub = y_pred[subject_mask, idx]
                 y_true_sub_centered = y_true_sub - torch.mean(y_true_sub)
                 y_pred_sub_centered = y_pred_sub - torch.mean(y_pred_sub)
-                cov_sub = float(torch.sum(y_true_sub_centered * y_pred_sub_centered).item())
-                std_prod_sub = float(
-                    torch.sqrt(
-                        torch.sum(y_true_sub_centered ** 2) * torch.sum(y_pred_sub_centered ** 2)
-                    ).item()
+                cov_sub = torch.sum(y_true_sub_centered * y_pred_sub_centered)
+                std_prod_sub = torch.sqrt(
+                    torch.sum(y_true_sub_centered ** 2) * torch.sum(y_pred_sub_centered ** 2)
                 )
-                r_sub = cov_sub / std_prod_sub if std_prod_sub != 0.0 else float("nan")
-                y_true_sub_var = float(torch.var(y_true_sub, unbiased=False).item())
-                y_pred_sub_var = float(torch.var(y_pred_sub, unbiased=False).item())
-                if not torch.isfinite(torch.tensor(r_sub)):
-                    culprit_subject_parts.append(
-                        f"sub{int(one_subject_id.item())}"
-                        f"(y_true_var={y_true_sub_var:.6g}, y_pred_var={y_pred_sub_var:.6g}, "
-                        f"std_prod={std_prod_sub:.6g}, r={r_sub})"
-                    )
-            detail = f"{detail}, culprit_subjects={culprit_subject_parts}"
-
-        details.append(f"{detail})")
-    print(
-        f"[Eval] non-finite {metric_name} dimensions: "
-        f"indices={nonfinite_indices}, details={details}"
+                if torch.isfinite(std_prod_sub) and bool((std_prod_sub > 0).item()):
+                    r_sub = cov_sub / std_prod_sub
+                else:
+                    r_sub = cov_sub.new_tensor(float("nan"))
+                if not torch.isfinite(r_sub):
+                    culprit_subjects.append(f"sub{int(one_subject_id.item())}")
+        dim_to_subjects[idx] = culprit_subjects
+    _print_grouped_eval_message(
+        f"[Eval] non-finite {metric_name} dimensions",
+        dim_to_subjects,
     )
 
 
 def _warn_undefined_aggregate(metric_name: str) -> None:
-    warnings.warn(
-        f"[Eval] aggregate {metric_name} is undefined because there are no valid dimensions.",
-        stacklevel=2,
-    )
+    print(f"[Eval] aggregate {metric_name} is undefined because there are no valid dimensions.")
 
 
 def _masked_mean(values: torch.Tensor, valid_mask: torch.Tensor, metric_name: str) -> torch.Tensor:
@@ -209,7 +218,7 @@ def compute_regression_metrics_from_outputs(
     ss_tot_per_dim = torch.sum((y_true - y_mean) ** 2, dim=0)
     valid_r2_mask = torch.isfinite(ss_tot_per_dim) & (ss_tot_per_dim > 0)
     invalid_r2_mask = ~valid_r2_mask
-    _warn_invalid_dims("r2", invalid_r2_mask)
+    _warn_invalid_dims("r2", invalid_r2_mask, y_true, sub_id)
     r2_per_dim = torch.full_like(ss_res_per_dim, float("nan"))
     r2_per_dim[valid_r2_mask] = 1.0 - (ss_res_per_dim[valid_r2_mask] / ss_tot_per_dim[valid_r2_mask])
 
@@ -228,7 +237,7 @@ def compute_regression_metrics_from_outputs(
     y_true_energy = torch.sum(y_true_centered ** 2, dim=0)
     valid_y_true_r_mask = torch.isfinite(y_true_energy) & (y_true_energy > 0)
     invalid_r_mask = ~valid_y_true_r_mask
-    _warn_invalid_dims("pearson_r", invalid_r_mask)
+    _warn_invalid_dims("pearson_r", invalid_r_mask, y_true, sub_id)
     nonfinite_r_mask = valid_y_true_r_mask & (~torch.isfinite(r_per_dim))
     _warn_nonfinite_metric_dims("pearson_r", nonfinite_r_mask, y_true, y_pred, sub_id, r_aggregation)
     valid_r_mask = valid_y_true_r_mask & torch.isfinite(r_per_dim)
