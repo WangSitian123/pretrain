@@ -62,6 +62,7 @@ sub_1.h5
   - `subject_day_specific`：subject 层使用当前样本的 `subject_embed(sub_id)`，day 层使用当前样本的 `day_embed(day_id)`。
   - `shared_subject_day`：所有样本共享一个 subject Q 和一个 day Q，Q 不随具体 `sub_id` 或 `day_id` 变化。
   - `token_self`：Q、K、V 都由当前层输入 tokens 计算，不使用 subject/day embedding 作为 Q。
+- `model.use_spatial_projection`：是否启用输入端空域通道投影。`true` 时先经过 `SpatialChannelProjection`，`false` 时跳过该层并直接进行 token 投影。
 - `model.use_subject_stratified_norm`：是否启用模型内部被试级 stratified normalization。开启时，验证集和测试集都会经过同一条 `model.forward()` 路径，在 encoder 输出的 `backbone_tokens` 后、以及对比学习分支的 `contrastive_tokens` 后按当前 batch 中的 `sub_id` 分组归一化。它不是对 `y_hat` 做输出反归一化，统计量来自当前 batch。
 
 ## loss

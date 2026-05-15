@@ -207,12 +207,31 @@ def _format_nonfinite_positions(mask: np.ndarray, max_items: int = NONFINITE_PRE
     return f"{preview}{suffix}"
 
 
-def _warn_nonfinite_matrix(name: str, matrix: np.ndarray) -> None:
+def _build_expected_nonfinite_mask(trial_uid_sorted: Any) -> np.ndarray:
+    trial_uid_tensor = trial_uid_sorted if isinstance(trial_uid_sorted, torch.Tensor) else torch.as_tensor(trial_uid_sorted)
+    valid_mask = build_valid_mask_from_trial_uid(trial_uid_tensor.to(torch.long))
+    expected_invalid_mask = (~valid_mask).cpu().numpy()
+    n = expected_invalid_mask.shape[0]
+    diag_idx = np.arange(n)
+    expected_invalid_mask[diag_idx, diag_idx] = True
+    return expected_invalid_mask
+
+
+def _warn_nonfinite_matrix(
+    name: str,
+    matrix: np.ndarray,
+    expected_invalid_mask: Optional[np.ndarray] = None,
+) -> None:
     invalid_mask = ~np.isfinite(matrix)
     if not np.any(invalid_mask):
         return
+    unexpected_invalid_mask = invalid_mask.copy()
+    if expected_invalid_mask is not None:
+        unexpected_invalid_mask &= ~expected_invalid_mask
+    if not np.any(unexpected_invalid_mask):
+        return
     warnings.warn(
-        f"[Vis] non-finite values in {name}: positions={_format_nonfinite_positions(invalid_mask)}",
+        f"[Vis] unexpected non-finite values in {name}: count={int(np.count_nonzero(unexpected_invalid_mask))}",
         stacklevel=2,
     )
 
@@ -244,8 +263,10 @@ def save_single_heatmap(
     subject_bar_palette: str,
     subject_bar_thickness: float,
     subject_bar_pad: float,
+    trial_uid_sorted: Any,
 ) -> None:
-    _warn_nonfinite_matrix(title, matrix)
+    expected_invalid_mask = _build_expected_nonfinite_mask(trial_uid_sorted)
+    _warn_nonfinite_matrix(title, matrix, expected_invalid_mask=expected_invalid_mask)
     m = matrix.copy()
     m[~np.isfinite(m)] = np.nan
     fig, ax = plt.subplots(figsize=(8, 6))
@@ -771,6 +792,7 @@ def run_heatmap_visualization(
         str(heat_cfg["subject_bar_palette"]),
         float(heat_cfg["subject_bar_thickness"]),
         float(heat_cfg["subject_bar_pad"]),
+        context.train_t_sorted,
     )
     save_single_heatmap(
         val_label_dist,
@@ -785,6 +807,7 @@ def run_heatmap_visualization(
         str(heat_cfg["subject_bar_palette"]),
         float(heat_cfg["subject_bar_thickness"]),
         float(heat_cfg["subject_bar_pad"]),
+        context.val_t_sorted,
     )
     save_single_heatmap(
         train_emb_dist,
@@ -799,6 +822,7 @@ def run_heatmap_visualization(
         str(heat_cfg["subject_bar_palette"]),
         float(heat_cfg["subject_bar_thickness"]),
         float(heat_cfg["subject_bar_pad"]),
+        context.train_t_sorted,
     )
     save_single_heatmap(
         val_emb_dist,
@@ -813,6 +837,7 @@ def run_heatmap_visualization(
         str(heat_cfg["subject_bar_palette"]),
         float(heat_cfg["subject_bar_thickness"]),
         float(heat_cfg["subject_bar_pad"]),
+        context.val_t_sorted,
     )
 
     print(f"[Vis] cache: {cache_path}")

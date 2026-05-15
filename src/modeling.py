@@ -51,15 +51,23 @@ class SpatialChannelProjection(nn.Module):
 
 
 class EEGTokenEmbedding(nn.Module):
-    def __init__(self, d_model: int, n_channels: int = 59, in_dim: int = 5):
+    def __init__(
+        self,
+        d_model: int,
+        n_channels: int = 59,
+        in_dim: int = 5,
+        use_spatial_projection: bool = True,
+    ):
         super().__init__()
+        self.use_spatial_projection = use_spatial_projection
         self.spatial_proj = SpatialChannelProjection(n_channels=n_channels)
         self.token_proj = nn.Linear(in_dim, d_model)
         self.channel_pos = nn.Parameter(torch.randn(n_channels, d_model) * 0.02)
         self.cls_token = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.spatial_proj(x)
+        if self.use_spatial_projection:
+            x = self.spatial_proj(x)
         token_e = self.token_proj(x)
         token_e = token_e + self.channel_pos.unsqueeze(0)
         cls = self.cls_token.expand(x.shape[0], -1, -1)
@@ -218,8 +226,14 @@ class SubjectDayConditionedContrastiveModel(nn.Module):
         reg_out_dim = cfg["model"].get("regression_out_dim", 11)
         self.condition_q_mode = str(cfg["model"].get("condition_q_mode", "subject_day_specific")).strip().lower()
         self.use_subject_stratified_norm = bool(cfg["model"].get("use_subject_stratified_norm", False))
+        use_spatial_projection = bool(cfg["model"].get("use_spatial_projection", True))
 
-        self.embed = EEGTokenEmbedding(d_model=d_model, n_channels=59, in_dim=5)
+        self.embed = EEGTokenEmbedding(
+            d_model=d_model,
+            n_channels=59,
+            in_dim=5,
+            use_spatial_projection=use_spatial_projection,
+        )
         self.cond = ConditionEmbeddings(
             d_model=d_model,
             n_subjects=cfg["data"]["num_subjects"],
