@@ -1,7 +1,7 @@
 import os
 import sys
 
-from src.engine import load_config, run_training
+from src.engine import load_config, run_training_from_config, validate_result_workbook, write_result_workbook
 
 
 class TeeStream:
@@ -32,6 +32,8 @@ def main() -> None:
         "configs",
         "subject_day_contrastive.yaml",
     )
+    cfg = load_config(config_path)
+    validate_result_workbook(cfg)
     log_path = build_terminal_log_path(config_path)
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
 
@@ -41,7 +43,8 @@ def main() -> None:
         sys.stdout = TeeStream(original_stdout, log_file)
         sys.stderr = TeeStream(original_stderr, log_file)
         try:
-            run_training(config_path)
+            summary = run_training_from_config(cfg)
+            write_result_workbook(cfg, summary["summary_metrics"])
         finally:
             sys.stdout = original_stdout
             sys.stderr = original_stderr

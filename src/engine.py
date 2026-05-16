@@ -30,6 +30,19 @@ from .vis import (
     save_metric_history,
 )
 
+RESULT_CONFIG_COLUMN = 16
+RESULT_METRIC_COLUMNS: Dict[str, int] = {
+    "test_avg_r": 7,
+    "test_r2": 8,
+    "test_max_r": 9,
+    "test_mse": 10,
+    "test_rmse": 11,
+    "test_mae": 12,
+    "best_epoch": 13,
+    "test_top1": 14,
+    "test_top5": 15,
+}
+
 
 @dataclass
 class TrainObjects:
@@ -56,6 +69,66 @@ class EpochLosses:
 def load_config(config_path: str) -> Dict:
     with open(config_path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def get_result_xlsx_path() -> str:
+    return os.path.join(os.path.dirname(os.path.dirname(__file__)), "result.xlsx")
+
+
+def get_result_config_name(cfg: Dict) -> str:
+    return os.path.basename(os.path.normpath(str(cfg["train"]["ckpt_dir"])))
+
+
+def _find_result_row(ws: Any, config_name: str) -> int:
+    matched_rows: List[int] = []
+    for row_idx in range(1, ws.max_row + 1):
+        cell_value = ws.cell(row_idx, RESULT_CONFIG_COLUMN).value
+        if cell_value == config_name:
+            matched_rows.append(row_idx)
+    if not matched_rows:
+        raise ValueError(f"result.xlsx column P has no row for config name: {config_name}")
+    if len(matched_rows) > 1:
+        raise ValueError(f"result.xlsx column P has duplicate rows for config name: {config_name}")
+    return matched_rows[0]
+
+
+def validate_result_workbook(cfg: Dict, result_path: Optional[str] = None) -> int:
+    from openpyxl import load_workbook
+
+    xlsx_path = result_path if result_path is not None else get_result_xlsx_path()
+    if not os.path.exists(xlsx_path):
+        raise FileNotFoundError(f"result.xlsx not found: {xlsx_path}")
+
+    config_name = get_result_config_name(cfg)
+    wb = load_workbook(xlsx_path)
+    ws = wb.active
+    row_idx = _find_result_row(ws, config_name)
+    wb.save(xlsx_path)
+    wb.close()
+    return row_idx
+
+
+def write_result_workbook(
+    cfg: Dict,
+    summary_metrics: Dict[str, float],
+    result_path: Optional[str] = None,
+) -> None:
+    from openpyxl import load_workbook
+
+    missing_metrics = [name for name in RESULT_METRIC_COLUMNS if name not in summary_metrics]
+    if missing_metrics:
+        raise KeyError(f"Missing summary metrics for result.xlsx: {missing_metrics}")
+
+    xlsx_path = result_path if result_path is not None else get_result_xlsx_path()
+    config_name = get_result_config_name(cfg)
+    wb = load_workbook(xlsx_path)
+    ws = wb.active
+    row_idx = _find_result_row(ws, config_name)
+    for metric_name, column_idx in RESULT_METRIC_COLUMNS.items():
+        ws.cell(row_idx, column_idx).value = float(summary_metrics[metric_name])
+    wb.save(xlsx_path)
+    wb.close()
+    print(f"[Result] saved result.xlsx row {row_idx} for config {config_name}: {xlsx_path}")
 
 
 def set_seed(seed: int) -> None:
@@ -715,6 +788,7 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
     if best_epoch is not None:
         metric_history["best_epoch"] = float(best_epoch)
         metric_history["best_metric_value"] = float(cast(float, best_metric_value))
+        test_summary_metrics["best_epoch"] = float(best_epoch)
         test_summary_metrics[f"best_{best_metric_name}"] = float(cast(float, best_metric_value))
         if objs.test_loader is not None:
             best_ckpt = torch.load(best_ckpt_path, map_location=device)
@@ -737,6 +811,7 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
             test_summary_metrics["test_rmse"] = test_rmse
             test_summary_metrics["test_r2"] = test_r2
             test_summary_metrics["test_avg_r"] = test_avg_r
+            test_summary_metrics["test_max_r"] = test_max_r
             test_max_dim_idx = int(cast(int, test_metrics["max_dim_idx"]))
             test_max_dim_name = _resolve_dim_name(test_max_dim_idx)
             regression_summary_line = (
@@ -779,6 +854,6 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
     return {"summary_lines": test_summary_lines, "summary_metrics": test_summary_metrics}
 
 
-def run_training(config_path: str) -> None:
+def run_training(config_path: str) -> Dict[str, Any]:
     cfg = load_config(config_path)
-    run_training_from_config(cfg)
+    return run_training_from_config(cfg)
