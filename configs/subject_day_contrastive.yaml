@@ -20,19 +20,19 @@ model:
   dropout: 0.05
   regression_hidden: 256
   regression_out_dim: 11
-  condition_q_mode: "subject_day_specific" # "subject_day_specific" / "shared_subject_day" / "token_self"
+  condition_q_mode: "shared_subject_day" # "subject_day_specific" / "shared_subject_day" / "token_self"
   use_spatial_projection: true
   use_subject_stratified_norm: true
 
 loss:
-  use_contrastive: true # true: contrastive_loss + reg_weight * reg_loss / false: only MSE regression loss
+  use_contrastive: false # true: contrastive_loss + reg_weight * reg_loss / false: only MSE regression loss
   tau: 0.07
   neg_ratio: 0.3
   reg_type: "mse" # 当前支持 "mse"
   reg_weight: 1.0 # total_loss = contrastive_loss + reg_weight * reg_loss
 
 train:
-  device: "cuda:2" # cuda:X / cpu
+  device: "cuda:0" # cuda:X / cpu
   batch_size: 64
   num_workers: 4
   pin_memory: true
@@ -41,7 +41,7 @@ train:
   epochs: 100
   ckpt_save_interval: 1
   mode: "train" # "train" / "eval"
-  ckpt_dir: "/mnt/dataset2/sitian/code_dataset2/pretrain/ckpt/6l_7tf_norm" # train 保存到该目录，eval 从该目录读取 .pt
+  ckpt_dir: "/mnt/dataset2/sitian/code_dataset2/pretrain/ckpt/6l_7tf_norm_wo_contr_shared_emb" # train 保存到该目录，eval 从该目录读取 .pt
 
 val:
   head: "both" # "distance" / "regression" / "both"
