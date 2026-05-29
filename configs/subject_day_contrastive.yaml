@@ -31,6 +31,15 @@ loss:
   reg_type: "mse" # 当前支持 "mse"
   reg_weight: 1.0 # total_loss = contrastive_loss + reg_weight * reg_loss
 
+loso_finetune:
+  enabled: true
+  samples_per_day: 2
+  epochs: 20
+  lr: 0.0001
+  weight_decay: 0.0001
+  batch_size: 16
+  seed: 20260324
+
 train:
   device: "cuda:0" # cuda:X / cpu
   batch_size: 64

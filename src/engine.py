@@ -60,6 +60,7 @@ class TrainObjects:
     train_loader: DataLoader
     train_bank_loader: DataLoader
     val_loader: DataLoader
+    loso_support_loader: Optional[DataLoader]
     test_loader: Optional[DataLoader]
     pair_sets: Optional[PairSets]
 
@@ -305,13 +306,88 @@ def build_regression_loss_fn(cfg: Dict) -> nn.Module:
     raise ValueError(f"Unsupported loss.reg_type: {reg_type}")
 
 
+def _is_loso_finetune_parameter(name: str, condition_q_mode: str) -> bool:
+    if condition_q_mode == "subject_day_specific":
+        return name.startswith("cond.subject_embed.") or name.startswith("cond.day_embed.")
+    if condition_q_mode == "shared_subject_day":
+        return name in {"cond.shared_subject_embed", "cond.shared_day_embed"}
+    if condition_q_mode == "token_self":
+        return name.startswith("encoder.") and ".q_proj." in name
+    raise ValueError(f"Unsupported model.condition_q_mode for LOSO finetune: {condition_q_mode}")
+
+
+def configure_loso_finetune_parameters(model: nn.Module, cfg: Dict) -> List[str]:
+    condition_q_mode = str(cfg["model"].get("condition_q_mode", "subject_day_specific")).strip().lower()
+    trainable_names: List[str] = []
+    for name, param in model.named_parameters():
+        trainable = _is_loso_finetune_parameter(name, condition_q_mode)
+        param.requires_grad = trainable
+        if trainable:
+            trainable_names.append(name)
+
+    if not trainable_names:
+        raise ValueError(f"No LOSO finetune parameters selected for condition_q_mode={condition_q_mode}")
+    return trainable_names
+
+
+def run_loso_finetune(
+    model: nn.Module,
+    support_loader: DataLoader,
+    regression_loss_fn: nn.Module,
+    cfg: Dict,
+    device: torch.device,
+) -> None:
+    loso_finetune_cfg = cast(Dict[str, Any], cfg.get("loso_finetune", {}))
+    if not bool(loso_finetune_cfg.get("enabled", False)):
+        return
+
+    trainable_names = configure_loso_finetune_parameters(model, cfg)
+    trainable_params = [param for param in model.parameters() if param.requires_grad]
+    optimizer = torch.optim.AdamW(
+        trainable_params,
+        lr=float(loso_finetune_cfg["lr"]),
+        weight_decay=float(loso_finetune_cfg.get("weight_decay", 0.0)),
+    )
+    epochs = int(loso_finetune_cfg["epochs"])
+    print(
+        f"[LOSO Finetune] enabled | epochs={epochs} | trainable_params={len(trainable_names)} "
+        f"| support_samples={len(cast(Any, support_loader.dataset))}"
+    )
+    for epoch in range(epochs):
+        model.train()
+        total_loss = 0.0
+        for batch in support_loader:
+            x = batch["x"].to(device)
+            y = batch["y"].to(device)
+            sub_id = batch["sub_id"].to(device)
+            day_id = batch["day_id"].to(device)
+
+            out = model(
+                x=x,
+                sub_id=sub_id,
+                day_id=day_id,
+                compute_contrastive=False,
+            )
+            loss = regression_loss_fn(out["y_hat"], y)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            total_loss += float(loss.item())
+
+        avg_loss = total_loss / len(support_loader)
+        print(f"[LOSO Finetune] epoch {epoch + 1}/{epochs} | regression_loss={avg_loss:.6f}")
+
+    for param in model.parameters():
+        param.requires_grad = True
+
+
 def build_train_objects(
     cfg: Dict,
     device: torch.device,
     data_context: Optional[PreparedData] = None,
 ) -> TrainObjects:
     use_contrastive = cast(bool, cfg["loss"]["use_contrastive"])
-    train_loader, train_bank_loader, val_loader, test_loader, pair_sets = build_dataloaders_and_pairs(
+    train_loader, train_bank_loader, val_loader, loso_support_loader, test_loader, pair_sets = build_dataloaders_and_pairs(
         cfg,
         data_context=data_context,
         build_pairs=use_contrastive,
@@ -337,6 +413,7 @@ def build_train_objects(
         train_loader=train_loader,
         train_bank_loader=train_bank_loader,
         val_loader=val_loader,
+        loso_support_loader=loso_support_loader,
         test_loader=test_loader,
         pair_sets=pair_sets,
     )
@@ -493,7 +570,7 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
                 regression=float(cached_reg_losses[idx]),
             )
 
-        _, train_bank_loader, val_loader, _, _ = build_dataloaders_and_pairs(
+        _, train_bank_loader, val_loader, _, _, _ = build_dataloaders_and_pairs(
             cfg,
             data_context=data_context,
             build_pairs=False,
@@ -854,6 +931,17 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
         if objs.test_loader is not None:
             best_ckpt = torch.load(best_ckpt_path, map_location=device)
             objs.model.load_state_dict(best_ckpt["model_state"], strict=False)
+            loso_finetune_cfg = cast(Dict[str, Any], cfg.get("loso_finetune", {}))
+            if bool(loso_finetune_cfg.get("enabled", False)) and bool(cfg["split"].get("is_loso_fold", False)):
+                if objs.loso_support_loader is None:
+                    raise ValueError("LOSO finetune is enabled but support_loader is empty.")
+                run_loso_finetune(
+                    model=objs.model,
+                    support_loader=objs.loso_support_loader,
+                    regression_loss_fn=objs.regression_loss_fn,
+                    cfg=cfg,
+                    device=device,
+                )
             test_metrics = evaluate_regression_metrics_with_per_dim(
                 model=objs.model,
                 data_loader=objs.test_loader,

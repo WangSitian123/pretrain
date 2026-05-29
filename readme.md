@@ -73,6 +73,18 @@ sub_1.h5
 - `loss.reg_type`：回归损失类型，当前支持 `"mse"`。
 - `loss.reg_weight`：回归损失权重。
 
+## loso_finetune
+
+- `loso_finetune.enabled`：是否在 `train_loso.py` 的每个 fold 中启用新被试 support 微调。启用时，训练结束后先加载该 fold 的 `best_epoch.pt`，再使用留出被试的 support 样本微调，最后在剩余留出被试样本上输出测试指标。
+- `loso_finetune.samples_per_day`：每个留出被试 day 选取的 support 样本数。样本来自不同评分事件，即不同 `trial_uid`；label 向量数值可以完全相同。
+- `loso_finetune.epochs`：support 微调轮数。
+- `loso_finetune.lr`：support 微调阶段 `AdamW` 学习率。
+- `loso_finetune.weight_decay`：support 微调阶段 `AdamW` 权重衰减。
+- `loso_finetune.batch_size`：support 微调阶段 DataLoader 的 batch 大小。
+- `loso_finetune.seed`：support 样本选择使用的随机种子。
+
+support 样本不参与最终测试指标。微调阶段固定只使用回归损失，不使用 contrastive memory bank；即使 `loss.use_contrastive: true`，support 微调也不会启用对比学习损失。
+
 ## train
 
 - `train.device`：训练设备，例如 `cuda:0`、`cuda:2` 或 `cpu`。

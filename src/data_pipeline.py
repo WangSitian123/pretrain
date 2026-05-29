@@ -2,7 +2,7 @@ import math
 import os
 from dataclasses import dataclass
 from glob import glob
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 import h5py
 import numpy as np
@@ -188,6 +188,54 @@ def expand_sample_indices_from_trials(trials: List[TrialMeta], selected_trial_ui
     return np.asarray(sample_indices, dtype=np.int64)
 
 
+def select_loso_support_sample_indices(
+    loaded: LoadedData,
+    test_sample_idx: np.ndarray,
+    samples_per_day: int,
+    seed: int,
+) -> np.ndarray:
+    if samples_per_day <= 0:
+        raise ValueError(f"loso_finetune.samples_per_day must be positive, got {samples_per_day}")
+
+    subject_ids = np.unique(loaded.sub_id[test_sample_idx])
+    if len(subject_ids) != 1:
+        raise ValueError(f"LOSO support selection expects one test subject, got {subject_ids.tolist()}")
+    subject_id = int(subject_ids[0])
+
+    rng = np.random.default_rng(seed)
+    support_sample_indices: List[int] = []
+    day_ids = np.unique(loaded.day_id[test_sample_idx])
+    for day_id_value in sorted(int(v) for v in day_ids.tolist()):
+        day_sample_idx = test_sample_idx[loaded.day_id[test_sample_idx] == day_id_value]
+        trial_to_samples: Dict[int, List[int]] = {}
+        for sample_idx_value in day_sample_idx.tolist():
+            trial_uid = int(loaded.trial_uid[int(sample_idx_value)])
+            trial_to_samples.setdefault(trial_uid, []).append(int(sample_idx_value))
+
+        trial_uids = sorted(trial_to_samples.keys())
+        if len(trial_uids) < samples_per_day:
+            raise ValueError(
+                "Insufficient LOSO support samples: "
+                f"subject_id={subject_id}, day_id={day_id_value}, "
+                f"distinct_trial_count={len(trial_uids)}, required={samples_per_day}"
+            )
+
+        selected_trials = np.asarray(trial_uids, dtype=np.int64)
+        selected_trials = selected_trials[rng.permutation(len(selected_trials))[:samples_per_day]]
+        for trial_uid_value in sorted(int(v) for v in selected_trials.tolist()):
+            candidate_samples = np.asarray(trial_to_samples[trial_uid_value], dtype=np.int64)
+            selected_sample = int(candidate_samples[rng.integers(0, len(candidate_samples))])
+            support_sample_indices.append(selected_sample)
+
+    return np.asarray(support_sample_indices, dtype=np.int64)
+
+
+def exclude_sample_indices(sample_indices: np.ndarray, excluded_sample_indices: np.ndarray) -> np.ndarray:
+    excluded: Set[int] = set(int(v) for v in excluded_sample_indices.tolist())
+    kept = [int(v) for v in sample_indices.tolist() if int(v) not in excluded]
+    return np.asarray(kept, dtype=np.int64)
+
+
 def normalize_x_by_subject(x: np.ndarray, sub_id: np.ndarray, stats_sample_idx: np.ndarray) -> np.ndarray:
     x_norm = x.copy()
 
@@ -314,7 +362,7 @@ def build_dataloaders_and_pairs(
     cfg: Dict,
     data_context: Optional[PreparedData] = None,
     build_pairs: bool = True,
-) -> Tuple[DataLoader, DataLoader, DataLoader, Optional[DataLoader], Optional[PairSets]]:
+) -> Tuple[DataLoader, DataLoader, DataLoader, Optional[DataLoader], Optional[DataLoader], Optional[PairSets]]:
     if data_context is None:
         data_context = prepare_data_context(cfg)
     else:
@@ -355,6 +403,23 @@ def build_dataloaders_and_pairs(
     train_sample_idx = expand_sample_indices_from_trials(loaded.trials, train_trial_uids)
     val_sample_idx = expand_sample_indices_from_trials(loaded.trials, val_trial_uids)
     test_sample_idx = expand_sample_indices_from_trials(loaded.trials, test_trial_uids)
+    loso_support_sample_idx = np.asarray([], dtype=np.int64)
+    loso_finetune_cfg = cast(Dict[str, Any], cfg.get("loso_finetune", {}))
+    if (
+        split_strategy == "cross_subject"
+        and bool(cfg["split"].get("is_loso_fold", False))
+        and bool(loso_finetune_cfg.get("enabled", False))
+    ):
+        loso_support_sample_idx = select_loso_support_sample_indices(
+            loaded=loaded,
+            test_sample_idx=test_sample_idx,
+            samples_per_day=int(loso_finetune_cfg.get("samples_per_day", 2)),
+            seed=int(loso_finetune_cfg.get("seed", cfg["split"]["seed"])),
+        )
+        test_sample_idx = exclude_sample_indices(
+            sample_indices=test_sample_idx,
+            excluded_sample_indices=loso_support_sample_idx,
+        )
 
     x_for_model = loaded.x
     if bool(cfg["data"].get("normalize_by_subject", True)):
@@ -383,6 +448,7 @@ def build_dataloaders_and_pairs(
     train_local_index = np.arange(len(train_sample_idx), dtype=np.int64)
     val_local_index = np.arange(len(val_sample_idx), dtype=np.int64)
     test_local_index = np.arange(len(test_sample_idx), dtype=np.int64)
+    loso_support_local_index = np.arange(len(loso_support_sample_idx), dtype=np.int64)
 
     train_ds = EEGDataset(
         x=x_for_model,
@@ -410,6 +476,15 @@ def build_dataloaders_and_pairs(
         trial_uid=loaded.trial_uid,
         sample_indices=test_sample_idx,
         local_index=test_local_index,
+    )
+    loso_support_ds = EEGDataset(
+        x=x_for_model,
+        y=loaded.y,
+        sub_id=loaded.sub_id,
+        day_id=loaded.day_id,
+        trial_uid=loaded.trial_uid,
+        sample_indices=loso_support_sample_idx,
+        local_index=loso_support_local_index,
     )
 
     train_loader = DataLoader(
@@ -446,9 +521,20 @@ def build_dataloaders_and_pairs(
             pin_memory=cfg["val"]["pin_memory"],
             drop_last=False,
         )
+    loso_support_loader = None
+    if len(loso_support_ds) > 0:
+        loso_support_loader = DataLoader(
+            loso_support_ds,
+            batch_size=int(loso_finetune_cfg.get("batch_size", cfg["train"]["batch_size"])),
+            shuffle=True,
+            num_workers=cfg["train"]["num_workers"],
+            pin_memory=cfg["train"]["pin_memory"],
+            drop_last=False,
+        )
 
     print(
-        f"[Split] samples | train={len(train_ds)} | val={len(val_ds)} | test={len(test_ds)}"
+        f"[Split] samples | train={len(train_ds)} | val={len(val_ds)} "
+        f"| loso_support={len(loso_support_ds)} | test={len(test_ds)}"
     )
 
-    return train_loader, train_bank_loader, val_loader, test_loader, pair_sets
+    return train_loader, train_bank_loader, val_loader, loso_support_loader, test_loader, pair_sets

@@ -4,7 +4,28 @@ import sys
 from typing import Dict, List
 
 from src.data_pipeline import PreparedData, prepare_data_context
-from src.engine import load_config, run_training_from_config
+from src.engine import (
+    RESULT_METRIC_COLUMNS,
+    _find_result_row,
+    _run_result_workbook_with_retry,
+    get_result_config_name,
+    get_result_xlsx_path,
+    load_config,
+    run_training_from_config,
+    validate_result_workbook,
+)
+
+
+LOSO_AVERAGE_METRIC_NAMES = (
+    "test_mse",
+    "test_mae",
+    "test_rmse",
+    "test_r2",
+    "test_avg_r",
+    "test_max_r",
+    "test_top1",
+    "test_top5",
+)
 
 
 class TeeStream:
@@ -31,6 +52,7 @@ def build_fold_config(base_cfg: Dict, subject_id: int) -> Dict:
     split_cfg = cfg["split"]
     split_cfg["strategy"] = "cross_subject"
     split_cfg["leave_subject_id"] = subject_id
+    split_cfg["is_loso_fold"] = True
 
     cfg["train"]["ckpt_dir"] = append_fold_suffix(str(cfg["train"]["ckpt_dir"]), subject_id)
     cfg["visualization"]["cache_dir"] = append_fold_suffix(str(cfg["visualization"]["cache_dir"]), subject_id)
@@ -52,70 +74,57 @@ def resolve_loso_subject_ids(cfg: Dict, data_context: PreparedData) -> List[int]
     return [int(subject_id) for subject_id in leave_subject_ids]
 
 
-def get_loso_summary_path(base_cfg: Dict) -> str:
-    ckpt_dir = str(base_cfg["train"]["ckpt_dir"])
-    ckpt_tag = os.path.basename(os.path.normpath(ckpt_dir))
-    metric_curve_dir = str(base_cfg["visualization"]["metric_curve"]["output_dir"])
-    vis_dir = os.path.dirname(os.path.normpath(metric_curve_dir))
-    summary_dir = os.path.join(vis_dir, "metric")
-    return os.path.join(summary_dir, f"{ckpt_tag}_train_loso_test_summary.txt")
-
-
 def get_terminal_log_path(base_cfg: Dict) -> str:
     ckpt_dir = str(base_cfg["train"]["ckpt_dir"])
     ckpt_tag = os.path.basename(os.path.normpath(ckpt_dir))
     return os.path.join(os.path.dirname(__file__), "vis", "output", f"{ckpt_tag}.txt")
 
 
-def append_loso_summary(summary_path: str, subject_id: int, ckpt_dir: str, summary_lines: List[str]) -> None:
-    with open(summary_path, "a", encoding="utf-8") as f:
-        f.write(f"[LOSO] leave subject {subject_id}\n")
-        f.write(f"ckpt_dir={ckpt_dir}\n")
-        for line in summary_lines:
-            f.write(f"{line}\n")
-        f.write("\n")
+def average_loso_summary_metrics(metric_sets: List[Dict[str, float]]) -> Dict[str, float]:
+    if not metric_sets:
+        raise ValueError("No LOSO fold metrics were collected.")
+
+    averaged_metrics: Dict[str, float] = {}
+    for metric_name in LOSO_AVERAGE_METRIC_NAMES:
+        missing_fold_indices = [idx for idx, metrics in enumerate(metric_sets) if metric_name not in metrics]
+        if missing_fold_indices:
+            raise KeyError(
+                f"Missing LOSO metric {metric_name} in fold indices: {missing_fold_indices}"
+            )
+        values = [float(metrics[metric_name]) for metrics in metric_sets]
+        averaged_metrics[metric_name] = sum(values) / len(values)
+    return averaged_metrics
 
 
-def average_summary_metrics(metric_sets: List[Dict[str, float]]) -> Dict[str, float]:
-    metric_names: List[str] = []
-    for metrics in metric_sets:
-        for name in metrics:
-            if name not in metric_names:
-                metric_names.append(name)
+def write_loso_average_result_workbook(
+    cfg: Dict,
+    averaged_metrics: Dict[str, float],
+    result_path: str | None = None,
+) -> None:
+    from openpyxl import load_workbook
 
-    averages: Dict[str, float] = {}
-    for name in metric_names:
-        values = [metrics[name] for metrics in metric_sets if name in metrics]
-        if values:
-            averages[name] = sum(values) / len(values)
-    return averages
+    missing_metrics = [name for name in LOSO_AVERAGE_METRIC_NAMES if name not in averaged_metrics]
+    if missing_metrics:
+        raise KeyError(f"Missing LOSO average metrics for result.xlsx: {missing_metrics}")
 
+    xlsx_path = result_path if result_path is not None else get_result_xlsx_path()
+    config_name = get_result_config_name(cfg)
 
-def format_metric_parts(metrics: Dict[str, float], names: List[str]) -> str:
-    return " | ".join(f"{name}={metrics[name]:.6f}" for name in names if name in metrics)
+    def write_once() -> int:
+        wb = load_workbook(xlsx_path)
+        try:
+            ws = wb.active
+            row_idx = _find_result_row(ws, config_name)
+            for metric_name in LOSO_AVERAGE_METRIC_NAMES:
+                column_idx = RESULT_METRIC_COLUMNS[metric_name]
+                ws.cell(row_idx, column_idx).value = float(averaged_metrics[metric_name])
+            wb.save(xlsx_path)
+            return row_idx
+        finally:
+            wb.close()
 
-
-def append_loso_average(summary_path: str, metric_sets: List[Dict[str, float]]) -> None:
-    averages = average_summary_metrics(metric_sets)
-    best_metric_names = [name for name in averages if name.startswith("best_")]
-    regression_names = best_metric_names + [
-        "test_mse",
-        "test_mae",
-        "test_rmse",
-        "test_r2",
-        "test_avg_r",
-    ]
-    distance_names = ["test_top1", "test_top5"]
-    regression_line = format_metric_parts(averages, regression_names)
-    distance_line = format_metric_parts(averages, distance_names)
-
-    with open(summary_path, "a", encoding="utf-8") as f:
-        f.write("[LOSO] average\n")
-        if regression_line:
-            f.write(f"{regression_line}\n")
-        if distance_line:
-            f.write(f"{distance_line}\n")
-        f.write("\n")
+    row_idx = _run_result_workbook_with_retry(f"write result.xlsx at {xlsx_path}", write_once)
+    print(f"[Result] saved LOSO average result.xlsx row {row_idx} for config {config_name}: {xlsx_path}")
 
 
 def main() -> None:
@@ -125,14 +134,11 @@ def main() -> None:
         "subject_day_contrastive.yaml",
     )
     base_cfg = load_config(config_path)
+    validate_result_workbook(base_cfg)
     data_context = prepare_data_context(base_cfg)
     subject_ids = resolve_loso_subject_ids(base_cfg, data_context)
-    summary_path = get_loso_summary_path(base_cfg)
     terminal_log_path = get_terminal_log_path(base_cfg)
-    os.makedirs(os.path.dirname(summary_path), exist_ok=True)
     os.makedirs(os.path.dirname(terminal_log_path), exist_ok=True)
-    with open(summary_path, "w", encoding="utf-8"):
-        pass
 
     with open(terminal_log_path, "w", encoding="utf-8") as log_file:
         original_stdout = sys.stdout
@@ -145,17 +151,9 @@ def main() -> None:
                 print(f"[LOSO] leave subject {subject_id}")
                 fold_cfg = build_fold_config(base_cfg, subject_id)
                 summary = run_training_from_config(fold_cfg, data_context=data_context)
-                summary_lines = summary["summary_lines"]
-                summary_metrics = summary["summary_metrics"]
-                summary_metric_sets.append(summary_metrics)
-                append_loso_summary(
-                    summary_path=summary_path,
-                    subject_id=subject_id,
-                    ckpt_dir=str(fold_cfg["train"]["ckpt_dir"]),
-                    summary_lines=summary_lines,
-                )
-
-            append_loso_average(summary_path, summary_metric_sets)
+                summary_metric_sets.append(summary["summary_metrics"])
+            averaged_metrics = average_loso_summary_metrics(summary_metric_sets)
+            write_loso_average_result_workbook(base_cfg, averaged_metrics)
         finally:
             sys.stdout = original_stdout
             sys.stderr = original_stderr

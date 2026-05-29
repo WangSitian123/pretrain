@@ -732,7 +732,7 @@ def run_heatmap_visualization(
     cache_hit = bool(heat_cfg["use_cache"]) and os.path.exists(cache_path)
 
     if context is None:
-        _, train_bank_loader, val_loader, _, _ = build_dataloaders_and_pairs(cfg, build_pairs=False)
+        _, train_bank_loader, val_loader, _, _, _ = build_dataloaders_and_pairs(cfg, build_pairs=False)
         context = build_heatmap_static_context(cfg, train_bank_loader, val_loader)
 
     if bool(heat_cfg["mark_subjects"]):
