@@ -26,6 +26,10 @@ def build_terminal_log_path(config_path: str) -> str:
     return os.path.join(os.path.dirname(__file__), "vis", "output", f"{config_name}.txt")
 
 
+def get_ckpt_dir_name(cfg) -> str:
+    return os.path.basename(os.path.normpath(str(cfg["train"]["ckpt_dir"])))
+
+
 def main() -> None:
     config_path = os.path.join(
         os.path.dirname(__file__),
@@ -33,7 +37,6 @@ def main() -> None:
         "subject_day_contrastive.yaml",
     )
     cfg = load_config(config_path)
-    validate_result_workbook(cfg)
     log_path = build_terminal_log_path(config_path)
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
 
@@ -43,6 +46,8 @@ def main() -> None:
         sys.stdout = TeeStream(original_stdout, log_file)
         sys.stderr = TeeStream(original_stderr, log_file)
         try:
+            print(get_ckpt_dir_name(cfg))
+            validate_result_workbook(cfg)
             summary = run_training_from_config(cfg)
             write_result_workbook(cfg, summary["summary_metrics"])
         finally:

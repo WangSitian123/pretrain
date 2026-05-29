@@ -80,6 +80,10 @@ def get_terminal_log_path(base_cfg: Dict) -> str:
     return os.path.join(os.path.dirname(__file__), "vis", "output", f"{ckpt_tag}.txt")
 
 
+def get_ckpt_dir_name(cfg: Dict) -> str:
+    return os.path.basename(os.path.normpath(str(cfg["train"]["ckpt_dir"])))
+
+
 def average_loso_summary_metrics(metric_sets: List[Dict[str, float]]) -> Dict[str, float]:
     if not metric_sets:
         raise ValueError("No LOSO fold metrics were collected.")
@@ -134,9 +138,6 @@ def main() -> None:
         "subject_day_contrastive.yaml",
     )
     base_cfg = load_config(config_path)
-    validate_result_workbook(base_cfg)
-    data_context = prepare_data_context(base_cfg)
-    subject_ids = resolve_loso_subject_ids(base_cfg, data_context)
     terminal_log_path = get_terminal_log_path(base_cfg)
     os.makedirs(os.path.dirname(terminal_log_path), exist_ok=True)
 
@@ -146,6 +147,10 @@ def main() -> None:
         sys.stdout = TeeStream(original_stdout, log_file)
         sys.stderr = TeeStream(original_stderr, log_file)
         try:
+            print(get_ckpt_dir_name(base_cfg))
+            validate_result_workbook(base_cfg)
+            data_context = prepare_data_context(base_cfg)
+            subject_ids = resolve_loso_subject_ids(base_cfg, data_context)
             summary_metric_sets: List[Dict[str, float]] = []
             for subject_id in subject_ids:
                 print(f"[LOSO] leave subject {subject_id}")
