@@ -195,6 +195,13 @@ def _compute_subject_mean_pearson_r_per_dim(
     return torch.stack(subject_r_per_dim, dim=0).mean(dim=0)
 
 
+def _compute_constant_dim_mask(values: torch.Tensor) -> torch.Tensor:
+    finite_dim_mask = torch.all(torch.isfinite(values), dim=0)
+    dim_min = torch.min(values, dim=0).values
+    dim_max = torch.max(values, dim=0).values
+    return finite_dim_mask & (dim_min == dim_max)
+
+
 def compute_regression_metrics_from_outputs(
     y_true: torch.Tensor,
     y_pred: torch.Tensor,
@@ -216,9 +223,16 @@ def compute_regression_metrics_from_outputs(
 
     ss_res_per_dim = torch.sum((y_true - y_pred) ** 2, dim=0)
     ss_tot_per_dim = torch.sum((y_true - y_mean) ** 2, dim=0)
-    valid_r2_mask = torch.isfinite(ss_tot_per_dim) & (ss_tot_per_dim > 0)
-    invalid_r2_mask = ~valid_r2_mask
-    _warn_invalid_dims("r2", invalid_r2_mask, y_true, sub_id)
+    constant_y_true_mask = _compute_constant_dim_mask(y_true)
+    constant_y_pred_mask = _compute_constant_dim_mask(y_pred)
+    constant_dim_mask = constant_y_true_mask | constant_y_pred_mask
+
+    r2_denominator_invalid_mask = (~constant_dim_mask) & (
+        (~torch.isfinite(ss_tot_per_dim)) | (ss_tot_per_dim <= 0)
+    )
+    valid_r2_mask = (~constant_dim_mask) & torch.isfinite(ss_tot_per_dim) & (ss_tot_per_dim > 0)
+    invalid_r2_mask = constant_dim_mask | r2_denominator_invalid_mask
+    _warn_invalid_dims("r2", r2_denominator_invalid_mask | constant_y_true_mask, y_true, sub_id)
     r2_per_dim = torch.full_like(ss_res_per_dim, float("nan"))
     r2_per_dim[valid_r2_mask] = 1.0 - (ss_res_per_dim[valid_r2_mask] / ss_tot_per_dim[valid_r2_mask])
 
@@ -235,9 +249,12 @@ def compute_regression_metrics_from_outputs(
 
     y_true_centered = y_true - y_mean
     y_true_energy = torch.sum(y_true_centered ** 2, dim=0)
-    valid_y_true_r_mask = torch.isfinite(y_true_energy) & (y_true_energy > 0)
-    invalid_r_mask = ~valid_y_true_r_mask
-    _warn_invalid_dims("pearson_r", invalid_r_mask, y_true, sub_id)
+    y_true_r_invalid_mask = (~constant_dim_mask) & (
+        (~torch.isfinite(y_true_energy)) | (y_true_energy <= 0)
+    )
+    valid_y_true_r_mask = (~constant_dim_mask) & torch.isfinite(y_true_energy) & (y_true_energy > 0)
+    invalid_r_mask = constant_dim_mask | y_true_r_invalid_mask
+    _warn_invalid_dims("pearson_r", y_true_r_invalid_mask | constant_y_true_mask, y_true, sub_id)
     nonfinite_r_mask = valid_y_true_r_mask & (~torch.isfinite(r_per_dim))
     _warn_nonfinite_metric_dims("pearson_r", nonfinite_r_mask, y_true, y_pred, sub_id, r_aggregation)
     valid_r_mask = valid_y_true_r_mask & torch.isfinite(r_per_dim)
