@@ -168,3 +168,18 @@ support 样本不参与最终测试指标。微调阶段固定只使用回归损
 - 数据较少时，可以适当降低 `loss.neg_ratio`。
 - 需要更密集的热力图记录时，可以调小 `visualization.heatmap.save_interval`。
 - 每个被试有 80-90 个 trial 时，`within_subject` 的 6:2:2 划分通常能为每个被试保留足够的训练样本估计输入归一化统计量。当前归一化是按被试汇总，不是按天单独估计。
+
+# 按 ckpt_dir 名称自动配置并训练
+
+运行 `python run_by_ckpt_name.py` 会读取 `configs/subject_day_contrastive.yaml` 中的 `train.ckpt_dir`，只取该路径的最后一级名称作为匹配字段来源。脚本会先按名称修改配置并保存回同一个 YAML 文件，然后在当前 terminal 或 tmux pane 中继续运行训练脚本。
+
+匹配规则如下：
+
+- 名称包含 `csub` 时，设置 `split.strategy: "cross_subject"` 并运行 `train_loso.py`；否则设置 `split.strategy: "within_subject"` 并运行 `train.py`。
+- 名称包含 `wo_norm` 时，设置 `data.normalize_by_subject: false` 和 `model.use_subject_stratified_norm: false`；不包含 `wo_norm` 但包含 `norm` 时，这两项设置为 `true`。
+- 名称包含 `wo_contr` 时，设置 `loss.use_contrastive: false`；否则设置为 `true`。
+- 名称包含 `wo_proj` 时，设置 `model.use_spatial_projection: false`；否则设置为 `true`。
+- 名称包含 `shared_emb` 时，设置 `model.condition_q_mode: "shared_subject_day"`；名称包含 `universal_QKV` 时，设置为 `"token_self"`；两者都没有时，设置为 `"subject_day_specific"`。
+- 名称包含 `persub_mean` 时，设置 `val.r_aggregation: "per_subject_mean"`；否则设置为 `"pooled"`。
+
+未列出的配置项保持读取时的值不变。字段匹配只针对 `ckpt_dir` 的最后一级名称，且大小写敏感；`wo_norm` 优先于 `norm`。
