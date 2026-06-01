@@ -5,14 +5,8 @@ from typing import Dict, List
 
 from src.data_pipeline import PreparedData, prepare_data_context
 from src.engine import (
-    RESULT_METRIC_COLUMNS,
-    _find_result_row,
-    _run_result_workbook_with_retry,
-    get_result_config_name,
-    get_result_xlsx_path,
     load_config,
     run_training_from_config,
-    validate_result_workbook,
 )
 
 
@@ -100,37 +94,6 @@ def average_loso_summary_metrics(metric_sets: List[Dict[str, float]]) -> Dict[st
     return averaged_metrics
 
 
-def write_loso_average_result_workbook(
-    cfg: Dict,
-    averaged_metrics: Dict[str, float],
-    result_path: str | None = None,
-) -> None:
-    from openpyxl import load_workbook
-
-    missing_metrics = [name for name in LOSO_AVERAGE_METRIC_NAMES if name not in averaged_metrics]
-    if missing_metrics:
-        raise KeyError(f"Missing LOSO average metrics for result.xlsx: {missing_metrics}")
-
-    xlsx_path = result_path if result_path is not None else get_result_xlsx_path()
-    config_name = get_result_config_name(cfg)
-
-    def write_once() -> int:
-        wb = load_workbook(xlsx_path)
-        try:
-            ws = wb.active
-            row_idx = _find_result_row(ws, config_name)
-            for metric_name in LOSO_AVERAGE_METRIC_NAMES:
-                column_idx = RESULT_METRIC_COLUMNS[metric_name]
-                ws.cell(row_idx, column_idx).value = float(averaged_metrics[metric_name])
-            wb.save(xlsx_path)
-            return row_idx
-        finally:
-            wb.close()
-
-    row_idx = _run_result_workbook_with_retry(f"write result.xlsx at {xlsx_path}", write_once)
-    print(f"[Result] saved LOSO average result.xlsx row {row_idx} for config {config_name}: {xlsx_path}")
-
-
 def main() -> None:
     config_path = os.path.join(
         os.path.dirname(__file__),
@@ -148,7 +111,6 @@ def main() -> None:
         sys.stderr = TeeStream(original_stderr, log_file)
         try:
             print(get_ckpt_dir_name(base_cfg))
-            validate_result_workbook(base_cfg)
             data_context = prepare_data_context(base_cfg)
             subject_ids = resolve_loso_subject_ids(base_cfg, data_context)
             summary_metric_sets: List[Dict[str, float]] = []
@@ -158,7 +120,11 @@ def main() -> None:
                 summary = run_training_from_config(fold_cfg, data_context=data_context)
                 summary_metric_sets.append(summary["summary_metrics"])
             averaged_metrics = average_loso_summary_metrics(summary_metric_sets)
-            write_loso_average_result_workbook(base_cfg, averaged_metrics)
+            metric_text = ", ".join(
+                f"{metric_name}={averaged_metrics[metric_name]:.6f}"
+                for metric_name in LOSO_AVERAGE_METRIC_NAMES
+            )
+            print(f"[LOSO Average] {metric_text}")
         finally:
             sys.stdout = original_stdout
             sys.stderr = original_stderr

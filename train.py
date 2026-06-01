@@ -1,7 +1,7 @@
 import os
 import sys
 
-from src.engine import load_config, run_training_from_config, validate_result_workbook, write_result_workbook
+from src.engine import load_config, run_training_from_config
 
 
 class TeeStream:
@@ -47,9 +47,12 @@ def main() -> None:
         sys.stderr = TeeStream(original_stderr, log_file)
         try:
             print(get_ckpt_dir_name(cfg))
-            validate_result_workbook(cfg)
             summary = run_training_from_config(cfg)
-            write_result_workbook(cfg, summary["summary_metrics"])
+            metric_text = ", ".join(
+                f"{metric_name}={float(metric_value):.6f}"
+                for metric_name, metric_value in summary["summary_metrics"].items()
+            )
+            print(f"[Summary Metrics] {metric_text}")
         finally:
             sys.stdout = original_stdout
             sys.stderr = original_stderr

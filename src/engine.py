@@ -1,9 +1,8 @@
 import os
 import random
-import time
 from dataclasses import dataclass
 from glob import glob
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, cast
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 import numpy as np
 import torch
@@ -31,24 +30,6 @@ from .vis import (
     save_metric_history,
 )
 
-RESULT_CONFIG_COLUMN = 16
-RESULT_RETRY_TIMEOUT_SECONDS = 1800.0
-RESULT_RETRY_INTERVAL_SECONDS = 5.0
-RESULT_METRIC_COLUMNS: Dict[str, int] = {
-    "test_avg_r": 7,
-    "test_r2": 8,
-    "test_max_r": 9,
-    "test_mse": 10,
-    "test_rmse": 11,
-    "test_mae": 12,
-    "best_epoch": 13,
-    "test_top1": 14,
-    "test_top5": 15,
-}
-RESULT_REQUIRED_METRICS = tuple(RESULT_METRIC_COLUMNS.keys()) + ("test_max_dim_idx",)
-T = TypeVar("T")
-
-
 @dataclass
 class TrainObjects:
     model: nn.Module
@@ -75,122 +56,6 @@ class EpochLosses:
 def load_config(config_path: str) -> Dict:
     with open(config_path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
-
-
-def get_result_xlsx_path() -> str:
-    return os.path.join(os.path.dirname(os.path.dirname(__file__)), "result.xlsx")
-
-
-def get_result_config_name(cfg: Dict) -> str:
-    return os.path.basename(os.path.normpath(str(cfg["train"]["ckpt_dir"])))
-
-
-def _is_result_workbook_busy_error(exc: OSError) -> bool:
-    winerror = getattr(exc, "winerror", None)
-    if winerror in {5, 32, 33}:
-        return True
-    errno_value = getattr(exc, "errno", None)
-    return errno_value in {13, 16}
-
-
-def _run_result_workbook_with_retry(
-    action_name: str,
-    fn: Callable[[], T],
-    timeout_seconds: float = RESULT_RETRY_TIMEOUT_SECONDS,
-    retry_interval_seconds: float = RESULT_RETRY_INTERVAL_SECONDS,
-) -> T:
-    start_time = time.monotonic()
-    while True:
-        try:
-            return fn()
-        except PermissionError as exc:
-            busy_error = True
-            last_error = exc
-        except OSError as exc:
-            busy_error = _is_result_workbook_busy_error(exc)
-            last_error = exc
-
-        if not busy_error:
-            raise last_error
-
-        elapsed = time.monotonic() - start_time
-        if elapsed >= timeout_seconds:
-            raise TimeoutError(
-                f"Timed out after {timeout_seconds:.0f}s while waiting to {action_name}. "
-                "Close result.xlsx in Excel or wait for other training processes to finish."
-            ) from last_error
-        time.sleep(retry_interval_seconds)
-
-
-def _find_result_row(ws: Any, config_name: str) -> int:
-    matched_rows: List[int] = []
-    for row_idx in range(1, ws.max_row + 1):
-        cell_value = ws.cell(row_idx, RESULT_CONFIG_COLUMN).value
-        if cell_value == config_name:
-            matched_rows.append(row_idx)
-    if not matched_rows:
-        raise ValueError(f"result.xlsx column P has no row for config name: {config_name}")
-    if len(matched_rows) > 1:
-        raise ValueError(f"result.xlsx column P has duplicate rows for config name: {config_name}")
-    return matched_rows[0]
-
-
-def validate_result_workbook(cfg: Dict, result_path: Optional[str] = None) -> int:
-    from openpyxl import load_workbook
-
-    xlsx_path = result_path if result_path is not None else get_result_xlsx_path()
-    if not os.path.exists(xlsx_path):
-        raise FileNotFoundError(f"result.xlsx not found: {xlsx_path}")
-
-    config_name = get_result_config_name(cfg)
-
-    def validate_once() -> int:
-        wb = load_workbook(xlsx_path)
-        try:
-            ws = wb.active
-            row_idx = _find_result_row(ws, config_name)
-            wb.save(xlsx_path)
-            return row_idx
-        finally:
-            wb.close()
-
-    return _run_result_workbook_with_retry(f"validate result.xlsx at {xlsx_path}", validate_once)
-
-
-def write_result_workbook(
-    cfg: Dict,
-    summary_metrics: Dict[str, float],
-    result_path: Optional[str] = None,
-) -> None:
-    from openpyxl import load_workbook
-
-    missing_metrics = [name for name in RESULT_REQUIRED_METRICS if name not in summary_metrics]
-    if missing_metrics:
-        raise KeyError(f"Missing summary metrics for result.xlsx: {missing_metrics}")
-
-    xlsx_path = result_path if result_path is not None else get_result_xlsx_path()
-    config_name = get_result_config_name(cfg)
-
-    def write_once() -> int:
-        wb = load_workbook(xlsx_path)
-        try:
-            ws = wb.active
-            row_idx = _find_result_row(ws, config_name)
-            for metric_name, column_idx in RESULT_METRIC_COLUMNS.items():
-                if metric_name == "test_max_r":
-                    test_max_r_value = float(summary_metrics["test_max_r"])
-                    test_max_dim_idx = int(float(summary_metrics["test_max_dim_idx"]))
-                    test_max_dim_name = _resolve_dim_name(test_max_dim_idx)
-                    ws.cell(row_idx, column_idx).value = f"{test_max_r_value:.6f}({test_max_dim_name})"
-                else:
-                    ws.cell(row_idx, column_idx).value = float(summary_metrics[metric_name])
-            wb.save(xlsx_path)
-            return row_idx
-        finally:
-            wb.close()
-
-    row_idx = _run_result_workbook_with_retry(f"write result.xlsx at {xlsx_path}", write_once)
-    print(f"[Result] saved result.xlsx row {row_idx} for config {config_name}: {xlsx_path}")
 
 
 def set_seed(seed: int) -> None:
