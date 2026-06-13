@@ -40,7 +40,16 @@ class PreparedData:
     raw_subject_ids: List[int]
     raw_day_ids: List[int]
     sub_map: Dict[int, int]
-    day_map: Dict[int, int]
+    day_map: Dict[Tuple[int, int], int]
+
+
+@dataclass
+class FinetuneLoaders:
+    support_loader: DataLoader
+    query_loader: DataLoader
+    contrast_pool_loader: Optional[DataLoader]
+    pair_sets: Optional[PairSets]
+    pool_size: int
 
 
 def _numeric_suffix(name: str, prefix: str) -> int:
@@ -223,9 +232,7 @@ def select_loso_support_sample_indices(
         selected_trials = np.asarray(trial_uids, dtype=np.int64)
         selected_trials = selected_trials[rng.permutation(len(selected_trials))[:samples_per_day]]
         for trial_uid_value in sorted(int(v) for v in selected_trials.tolist()):
-            candidate_samples = np.asarray(trial_to_samples[trial_uid_value], dtype=np.int64)
-            selected_sample = int(candidate_samples[rng.integers(0, len(candidate_samples))])
-            support_sample_indices.append(selected_sample)
+            support_sample_indices.extend(sorted(trial_to_samples[trial_uid_value]))
 
     return np.asarray(support_sample_indices, dtype=np.int64)
 
@@ -332,22 +339,36 @@ def prepare_data_context(cfg: Dict) -> PreparedData:
     )
     print('Data loaded')
 
-    unique_sub = np.unique(loaded.sub_id)
+    raw_sub_per_sample = loaded.sub_id.copy()
+    raw_day_per_sample = loaded.day_id.copy()
+
+    unique_sub = np.unique(raw_sub_per_sample)
     raw_subject_ids = [int(v) for v in unique_sub.tolist()]
     sub_map = {int(v): i for i, v in enumerate(unique_sub.tolist())}
     loaded.sub_id = np.asarray([sub_map[int(v)] for v in loaded.sub_id], dtype=np.int64)
 
-    unique_day = np.unique(loaded.day_id)
+    unique_day = np.unique(raw_day_per_sample)
     raw_day_ids = [int(v) for v in unique_day.tolist()]
-    day_map = {int(v): i for i, v in enumerate(unique_day.tolist())}
-    loaded.day_id = np.asarray([day_map[int(v)] for v in loaded.day_id], dtype=np.int64)
+    subject_day_keys = sorted(
+        {(int(sub_id), int(day_id)) for sub_id, day_id in zip(raw_sub_per_sample.tolist(), raw_day_per_sample.tolist())}
+    )
+    day_map = {key: i for i, key in enumerate(subject_day_keys)}
+    loaded.day_id = np.asarray(
+        [
+            day_map[(int(sub_id), int(day_id))]
+            for sub_id, day_id in zip(raw_sub_per_sample.tolist(), raw_day_per_sample.tolist())
+        ],
+        dtype=np.int64,
+    )
 
     for t in loaded.trials:
-        t.sub_id = sub_map[int(t.sub_id)]
-        t.day_id = day_map[int(t.day_id)]
+        raw_trial_sub_id = int(t.sub_id)
+        raw_trial_day_id = int(t.day_id)
+        t.sub_id = sub_map[raw_trial_sub_id]
+        t.day_id = day_map[(raw_trial_sub_id, raw_trial_day_id)]
 
     cfg["data"]["num_subjects"] = int(len(unique_sub))
-    cfg["data"]["num_days"] = int(len(unique_day))
+    cfg["data"]["num_days"] = int(len(subject_day_keys))
 
     return PreparedData(
         loaded=loaded,
@@ -362,12 +383,21 @@ def build_dataloaders_and_pairs(
     cfg: Dict,
     data_context: Optional[PreparedData] = None,
     build_pairs: bool = True,
-) -> Tuple[DataLoader, DataLoader, DataLoader, Optional[DataLoader], Optional[DataLoader], Optional[PairSets]]:
+) -> Tuple[
+    DataLoader,
+    DataLoader,
+    DataLoader,
+    Optional[DataLoader],
+    Optional[DataLoader],
+    Optional[PairSets],
+    Optional[FinetuneLoaders],
+    Optional[FinetuneLoaders],
+]:
     if data_context is None:
         data_context = prepare_data_context(cfg)
     else:
         cfg["data"]["num_subjects"] = int(len(data_context.raw_subject_ids))
-        cfg["data"]["num_days"] = int(len(data_context.raw_day_ids))
+        cfg["data"]["num_days"] = int(len(data_context.day_map))
 
     loaded = data_context.loaded
 
@@ -401,24 +431,37 @@ def build_dataloaders_and_pairs(
         )
 
     train_sample_idx = expand_sample_indices_from_trials(loaded.trials, train_trial_uids)
-    val_sample_idx = expand_sample_indices_from_trials(loaded.trials, val_trial_uids)
-    test_sample_idx = expand_sample_indices_from_trials(loaded.trials, test_trial_uids)
-    loso_support_sample_idx = np.asarray([], dtype=np.int64)
+    val_all_sample_idx = expand_sample_indices_from_trials(loaded.trials, val_trial_uids)
+    test_all_sample_idx = expand_sample_indices_from_trials(loaded.trials, test_trial_uids)
+    val_sample_idx = val_all_sample_idx
+    test_sample_idx = test_all_sample_idx
+    val_support_sample_idx = np.asarray([], dtype=np.int64)
+    test_support_sample_idx = np.asarray([], dtype=np.int64)
     loso_finetune_cfg = cast(Dict[str, Any], cfg.get("loso_finetune", {}))
     if (
         split_strategy == "cross_subject"
         and bool(cfg["split"].get("is_loso_fold", False))
         and bool(loso_finetune_cfg.get("enabled", False))
     ):
-        loso_support_sample_idx = select_loso_support_sample_indices(
+        val_support_sample_idx = select_loso_support_sample_indices(
             loaded=loaded,
-            test_sample_idx=test_sample_idx,
+            test_sample_idx=val_all_sample_idx,
+            samples_per_day=int(loso_finetune_cfg.get("samples_per_day", 2)),
+            seed=int(loso_finetune_cfg.get("seed", cfg["split"]["seed"])),
+        )
+        val_sample_idx = exclude_sample_indices(
+            sample_indices=val_all_sample_idx,
+            excluded_sample_indices=val_support_sample_idx,
+        )
+        test_support_sample_idx = select_loso_support_sample_indices(
+            loaded=loaded,
+            test_sample_idx=test_all_sample_idx,
             samples_per_day=int(loso_finetune_cfg.get("samples_per_day", 2)),
             seed=int(loso_finetune_cfg.get("seed", cfg["split"]["seed"])),
         )
         test_sample_idx = exclude_sample_indices(
-            sample_indices=test_sample_idx,
-            excluded_sample_indices=loso_support_sample_idx,
+            sample_indices=test_all_sample_idx,
+            excluded_sample_indices=test_support_sample_idx,
         )
 
     x_for_model = loaded.x
@@ -448,7 +491,17 @@ def build_dataloaders_and_pairs(
     train_local_index = np.arange(len(train_sample_idx), dtype=np.int64)
     val_local_index = np.arange(len(val_sample_idx), dtype=np.int64)
     test_local_index = np.arange(len(test_sample_idx), dtype=np.int64)
-    loso_support_local_index = np.arange(len(loso_support_sample_idx), dtype=np.int64)
+    val_support_local_index = np.arange(len(train_sample_idx), len(train_sample_idx) + len(val_support_sample_idx), dtype=np.int64)
+    test_support_start = len(train_sample_idx) + len(val_all_sample_idx)
+    test_support_local_index = np.arange(
+        test_support_start,
+        test_support_start + len(test_support_sample_idx),
+        dtype=np.int64,
+    )
+    val_pool_sample_idx = np.concatenate([train_sample_idx, val_support_sample_idx])
+    test_pool_sample_idx = np.concatenate([train_sample_idx, val_all_sample_idx, test_support_sample_idx])
+    val_pool_local_index = np.arange(len(val_pool_sample_idx), dtype=np.int64)
+    test_pool_local_index = np.arange(len(test_pool_sample_idx), dtype=np.int64)
 
     train_ds = EEGDataset(
         x=x_for_model,
@@ -477,14 +530,41 @@ def build_dataloaders_and_pairs(
         sample_indices=test_sample_idx,
         local_index=test_local_index,
     )
-    loso_support_ds = EEGDataset(
+    val_support_ds = EEGDataset(
         x=x_for_model,
         y=loaded.y,
         sub_id=loaded.sub_id,
         day_id=loaded.day_id,
         trial_uid=loaded.trial_uid,
-        sample_indices=loso_support_sample_idx,
-        local_index=loso_support_local_index,
+        sample_indices=val_support_sample_idx,
+        local_index=val_support_local_index,
+    )
+    test_support_ds = EEGDataset(
+        x=x_for_model,
+        y=loaded.y,
+        sub_id=loaded.sub_id,
+        day_id=loaded.day_id,
+        trial_uid=loaded.trial_uid,
+        sample_indices=test_support_sample_idx,
+        local_index=test_support_local_index,
+    )
+    val_pool_ds = EEGDataset(
+        x=x_for_model,
+        y=loaded.y,
+        sub_id=loaded.sub_id,
+        day_id=loaded.day_id,
+        trial_uid=loaded.trial_uid,
+        sample_indices=val_pool_sample_idx,
+        local_index=val_pool_local_index,
+    )
+    test_pool_ds = EEGDataset(
+        x=x_for_model,
+        y=loaded.y,
+        sub_id=loaded.sub_id,
+        day_id=loaded.day_id,
+        trial_uid=loaded.trial_uid,
+        sample_indices=test_pool_sample_idx,
+        local_index=test_pool_local_index,
     )
 
     train_loader = DataLoader(
@@ -521,20 +601,93 @@ def build_dataloaders_and_pairs(
             pin_memory=cfg["val"]["pin_memory"],
             drop_last=False,
         )
-    loso_support_loader = None
-    if len(loso_support_ds) > 0:
-        loso_support_loader = DataLoader(
-            loso_support_ds,
+    val_finetune_loaders = None
+    test_finetune_loaders = None
+    val_support_loader = None
+    if len(val_support_ds) > 0:
+        val_support_loader = DataLoader(
+            val_support_ds,
             batch_size=int(loso_finetune_cfg.get("batch_size", cfg["train"]["batch_size"])),
             shuffle=True,
             num_workers=cfg["train"]["num_workers"],
             pin_memory=cfg["train"]["pin_memory"],
             drop_last=False,
         )
+    test_support_loader = None
+    if len(test_support_ds) > 0:
+        test_support_loader = DataLoader(
+            test_support_ds,
+            batch_size=int(loso_finetune_cfg.get("batch_size", cfg["train"]["batch_size"])),
+            shuffle=True,
+            num_workers=cfg["train"]["num_workers"],
+            pin_memory=cfg["train"]["pin_memory"],
+            drop_last=False,
+        )
+    val_pool_loader = None
+    if len(val_support_ds) > 0:
+        val_pool_loader = DataLoader(
+            val_pool_ds,
+            batch_size=cfg["val"]["batch_size"],
+            shuffle=False,
+            num_workers=cfg["val"]["num_workers"],
+            pin_memory=cfg["val"]["pin_memory"],
+            drop_last=False,
+        )
+    test_pool_loader = None
+    if len(test_support_ds) > 0:
+        test_pool_loader = DataLoader(
+            test_pool_ds,
+            batch_size=cfg["val"]["batch_size"],
+            shuffle=False,
+            num_workers=cfg["val"]["num_workers"],
+            pin_memory=cfg["val"]["pin_memory"],
+            drop_last=False,
+        )
+
+    val_pool_pair_sets = None
+    test_pool_pair_sets = None
+    if build_pairs and len(val_support_ds) > 0:
+        val_pool_pair_sets = precompute_pairs(
+            train_labels=loaded.y[val_pool_sample_idx],
+            train_trial_uid=loaded.trial_uid[val_pool_sample_idx],
+            neg_top_ratio=cfg["loss"]["neg_ratio"],
+        )
+    if build_pairs and len(test_support_ds) > 0:
+        test_pool_pair_sets = precompute_pairs(
+            train_labels=loaded.y[test_pool_sample_idx],
+            train_trial_uid=loaded.trial_uid[test_pool_sample_idx],
+            neg_top_ratio=cfg["loss"]["neg_ratio"],
+        )
+
+    if val_support_loader is not None:
+        val_finetune_loaders = FinetuneLoaders(
+            support_loader=val_support_loader,
+            query_loader=val_loader,
+            contrast_pool_loader=val_pool_loader,
+            pair_sets=val_pool_pair_sets,
+            pool_size=len(val_pool_ds),
+        )
+    if test_support_loader is not None and test_loader is not None:
+        test_finetune_loaders = FinetuneLoaders(
+            support_loader=test_support_loader,
+            query_loader=test_loader,
+            contrast_pool_loader=test_pool_loader,
+            pair_sets=test_pool_pair_sets,
+            pool_size=len(test_pool_ds),
+        )
 
     print(
         f"[Split] samples | train={len(train_ds)} | val={len(val_ds)} "
-        f"| loso_support={len(loso_support_ds)} | test={len(test_ds)}"
+        f"| val_support={len(val_support_ds)} | test_support={len(test_support_ds)} | test={len(test_ds)}"
     )
 
-    return train_loader, train_bank_loader, val_loader, loso_support_loader, test_loader, pair_sets
+    return (
+        train_loader,
+        train_bank_loader,
+        val_loader,
+        test_support_loader,
+        test_loader,
+        pair_sets,
+        val_finetune_loaders,
+        test_finetune_loaders,
+    )

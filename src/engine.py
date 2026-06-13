@@ -10,7 +10,7 @@ import torch.nn as nn
 import yaml
 from torch.utils.data import DataLoader
 
-from .data_pipeline import PairSets, PreparedData, build_dataloaders_and_pairs
+from .data_pipeline import FinetuneLoaders, PairSets, PreparedData, build_dataloaders_and_pairs
 from .metrics_and_eval import (
     EMOTION_DIM_NAMES,
     collect_labels_from_loader,
@@ -41,9 +41,10 @@ class TrainObjects:
     train_loader: DataLoader
     train_bank_loader: DataLoader
     val_loader: DataLoader
-    loso_support_loader: Optional[DataLoader]
     test_loader: Optional[DataLoader]
     pair_sets: Optional[PairSets]
+    val_finetune: Optional[FinetuneLoaders]
+    test_finetune: Optional[FinetuneLoaders]
 
 
 @dataclass
@@ -198,13 +199,18 @@ def configure_loso_finetune_parameters(model: nn.Module, cfg: Dict) -> List[str]
 def run_loso_finetune(
     model: nn.Module,
     support_loader: DataLoader,
+    contrast_pool_loader: Optional[DataLoader],
+    pair_sets: Optional[PairSets],
+    contrastive_loss_fn: nn.Module,
     regression_loss_fn: nn.Module,
+    reg_weight: float,
+    use_contrastive: bool,
     cfg: Dict,
     device: torch.device,
-) -> None:
+) -> EpochLosses:
     loso_finetune_cfg = cast(Dict[str, Any], cfg.get("loso_finetune", {}))
     if not bool(loso_finetune_cfg.get("enabled", False)):
-        return
+        return EpochLosses(total=0.0, contrastive=0.0, regression=0.0)
 
     trainable_names = configure_loso_finetune_parameters(model, cfg)
     trainable_params = [param for param in model.parameters() if param.requires_grad]
@@ -216,11 +222,23 @@ def run_loso_finetune(
     epochs = int(loso_finetune_cfg["epochs"])
     print(
         f"[LOSO Finetune] enabled | epochs={epochs} | trainable_params={len(trainable_names)} "
-        f"| support_samples={len(cast(Any, support_loader.dataset))}"
+        f"| support_samples={len(cast(Any, support_loader.dataset))} | use_contrastive={use_contrastive}"
     )
+    last_epoch_losses = EpochLosses(total=0.0, contrastive=0.0, regression=0.0)
     for epoch in range(epochs):
+        memory_bank = None
+        if use_contrastive:
+            memory_bank = refresh_memory_bank(
+                model=model,
+                train_bank_loader=cast(DataLoader, contrast_pool_loader),
+                device=device,
+                n_train=len(cast(Any, cast(DataLoader, contrast_pool_loader).dataset)),
+                d_z=int(cfg["model"]["D_z"]),
+            )
         model.train()
         total_loss = 0.0
+        contrastive_loss_sum = 0.0
+        regression_loss_sum = 0.0
         for batch in support_loader:
             x = batch["x"].to(device)
             y = batch["y"].to(device)
@@ -231,19 +249,75 @@ def run_loso_finetune(
                 x=x,
                 sub_id=sub_id,
                 day_id=day_id,
-                compute_contrastive=False,
+                compute_contrastive=use_contrastive,
             )
-            loss = regression_loss_fn(out["y_hat"], y)
+            regression_loss = regression_loss_fn(out["y_hat"], y)
+            if use_contrastive:
+                contrastive_loss = contrastive_loss_fn(
+                    z=out["z"],
+                    batch_local_idx=batch["local_index"].to(device),
+                    memory_bank=cast(torch.Tensor, memory_bank),
+                    pair_sets=cast(PairSets, pair_sets),
+                )
+                loss = contrastive_loss + reg_weight * regression_loss
+            else:
+                contrastive_loss = regression_loss.new_tensor(0.0)
+                loss = regression_loss
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
             total_loss += float(loss.item())
+            contrastive_loss_sum += float(contrastive_loss.item())
+            regression_loss_sum += float(regression_loss.item())
 
-        avg_loss = total_loss / len(support_loader)
-        print(f"[LOSO Finetune] epoch {epoch + 1}/{epochs} | regression_loss={avg_loss:.6f}")
+        last_epoch_losses = EpochLosses(
+            total=total_loss / len(support_loader),
+            contrastive=contrastive_loss_sum / len(support_loader),
+            regression=regression_loss_sum / len(support_loader),
+        )
+        print(
+            f"[LOSO Finetune] epoch {epoch + 1}/{epochs} | total_loss={last_epoch_losses.total:.6f} "
+            f"| contrastive_loss={last_epoch_losses.contrastive:.6f} "
+            f"| regression_loss={last_epoch_losses.regression:.6f}"
+        )
 
     for param in model.parameters():
         param.requires_grad = True
+    return last_epoch_losses
+
+
+def build_loso_finetuned_eval_model(
+    source_model: nn.Module,
+    cfg: Dict,
+    finetune_loaders: Optional[FinetuneLoaders],
+    contrastive_loss_fn: nn.Module,
+    regression_loss_fn: nn.Module,
+    reg_weight: float,
+    use_contrastive: bool,
+    device: torch.device,
+) -> nn.Module:
+    if not (
+        bool(cfg.get("loso_finetune", {}).get("enabled", False))
+        and bool(cfg["split"].get("is_loso_fold", False))
+        and finetune_loaders is not None
+    ):
+        return source_model
+
+    eval_model = SubjectDayConditionedContrastiveModel(cfg).to(device)
+    eval_model.load_state_dict(source_model.state_dict())
+    run_loso_finetune(
+        model=eval_model,
+        support_loader=finetune_loaders.support_loader,
+        contrast_pool_loader=finetune_loaders.contrast_pool_loader,
+        pair_sets=finetune_loaders.pair_sets,
+        contrastive_loss_fn=contrastive_loss_fn,
+        regression_loss_fn=regression_loss_fn,
+        reg_weight=reg_weight,
+        use_contrastive=use_contrastive,
+        cfg=cfg,
+        device=device,
+    )
+    return eval_model
 
 
 def build_train_objects(
@@ -252,7 +326,16 @@ def build_train_objects(
     data_context: Optional[PreparedData] = None,
 ) -> TrainObjects:
     use_contrastive = cast(bool, cfg["loss"]["use_contrastive"])
-    train_loader, train_bank_loader, val_loader, loso_support_loader, test_loader, pair_sets = build_dataloaders_and_pairs(
+    (
+        train_loader,
+        train_bank_loader,
+        val_loader,
+        _test_support_loader,
+        test_loader,
+        pair_sets,
+        val_finetune,
+        test_finetune,
+    ) = build_dataloaders_and_pairs(
         cfg,
         data_context=data_context,
         build_pairs=use_contrastive,
@@ -278,9 +361,10 @@ def build_train_objects(
         train_loader=train_loader,
         train_bank_loader=train_bank_loader,
         val_loader=val_loader,
-        loso_support_loader=loso_support_loader,
         test_loader=test_loader,
         pair_sets=pair_sets,
+        val_finetune=val_finetune,
+        test_finetune=test_finetune,
     )
 
 
@@ -364,6 +448,10 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
     curve_use_cache = bool(curve_cfg.get("use_cache", False))
     best_metric_name = str(cfg.get("val", {}).get("best_metric", "avg_r")).strip().lower()
     r_aggregation = resolve_r_aggregation(cfg)
+    use_contrastive_for_finetune = bool(cfg["loss"]["use_contrastive"])
+    finetune_contrastive_loss_fn = SupervisedContrastiveEuclideanLoss(tau=cfg["loss"]["tau"])
+    finetune_regression_loss_fn = build_regression_loss_fn(cfg)
+    finetune_reg_weight = float(cfg["loss"].get("reg_weight", 1.0))
     best_metric_value: Optional[float] = None
     best_epoch: Optional[int] = None
     test_summary_lines: List[str] = []
@@ -435,10 +523,19 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
                 regression=float(cached_reg_losses[idx]),
             )
 
-        _, train_bank_loader, val_loader, _, _, _ = build_dataloaders_and_pairs(
+        (
+            _train_loader,
+            train_bank_loader,
+            val_loader,
+            _test_support_loader,
+            _test_loader,
+            _pair_sets,
+            val_finetune,
+            _test_finetune,
+        ) = build_dataloaders_and_pairs(
             cfg,
             data_context=data_context,
-            build_pairs=False,
+            build_pairs=use_contrastive_for_finetune,
         )
         model = SubjectDayConditionedContrastiveModel(cfg).to(device)
         heatmap_context = build_heatmap_static_context(cfg, train_bank_loader, val_loader) if heat_enabled else None
@@ -450,6 +547,16 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
         for epoch, path in ckpt_epochs:
             ckpt = torch.load(path, map_location=device)
             model.load_state_dict(ckpt["model_state"], strict=False)
+            val_eval_model = build_loso_finetuned_eval_model(
+                source_model=model,
+                cfg=cfg,
+                finetune_loaders=val_finetune,
+                contrastive_loss_fn=finetune_contrastive_loss_fn,
+                regression_loss_fn=finetune_regression_loss_fn,
+                reg_weight=finetune_reg_weight,
+                use_contrastive=use_contrastive_for_finetune,
+                device=device,
+            )
             if epoch not in cached_loss_by_epoch:
                 raise KeyError(
                     f"Metric cache {metric_cache_path} is missing epoch {epoch} loss entries in the new format."
@@ -468,7 +575,7 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
                     val_top5_count,
                     val_total,
                 ) = validate_nn_consistency(
-                    model=model,
+                    model=val_eval_model,
                     val_loader=val_loader,
                     device=device,
                 )
@@ -493,7 +600,7 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
                     r_aggregation=r_aggregation,
                 )
                 val_metrics = evaluate_regression_metrics_with_per_dim(
-                    model=model,
+                    model=val_eval_model,
                     data_loader=val_loader,
                     device=device,
                     r_aggregation=r_aggregation,
@@ -643,6 +750,16 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
         metric_history["train_total_loss"].append(float(epoch_losses.total))
         metric_history["train_contrastive_loss"].append(float(epoch_losses.contrastive))
         metric_history["train_reg_loss"].append(float(epoch_losses.regression))
+        val_eval_model = build_loso_finetuned_eval_model(
+            source_model=objs.model,
+            cfg=cfg,
+            finetune_loaders=objs.val_finetune,
+            contrastive_loss_fn=objs.contrastive_loss_fn,
+            regression_loss_fn=objs.regression_loss_fn,
+            reg_weight=objs.reg_weight,
+            use_contrastive=objs.use_contrastive,
+            device=device,
+        )
 
         if "distance" in val_heads:
             (
@@ -652,7 +769,7 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
                 val_top5_count,
                 val_total,
             ) = validate_nn_consistency(
-                model=objs.model,
+                model=val_eval_model,
                 val_loader=objs.val_loader,
                 device=device,
             )
@@ -677,7 +794,7 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
                 r_aggregation=r_aggregation,
             )
             val_metrics = evaluate_regression_metrics_with_per_dim(
-                model=objs.model,
+                model=val_eval_model,
                 data_loader=objs.val_loader,
                 device=device,
                 r_aggregation=r_aggregation,
@@ -796,19 +913,18 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
         if objs.test_loader is not None:
             best_ckpt = torch.load(best_ckpt_path, map_location=device)
             objs.model.load_state_dict(best_ckpt["model_state"], strict=False)
-            loso_finetune_cfg = cast(Dict[str, Any], cfg.get("loso_finetune", {}))
-            if bool(loso_finetune_cfg.get("enabled", False)) and bool(cfg["split"].get("is_loso_fold", False)):
-                if objs.loso_support_loader is None:
-                    raise ValueError("LOSO finetune is enabled but support_loader is empty.")
-                run_loso_finetune(
-                    model=objs.model,
-                    support_loader=objs.loso_support_loader,
-                    regression_loss_fn=objs.regression_loss_fn,
-                    cfg=cfg,
-                    device=device,
-                )
+            test_eval_model = build_loso_finetuned_eval_model(
+                source_model=objs.model,
+                cfg=cfg,
+                finetune_loaders=objs.test_finetune,
+                contrastive_loss_fn=objs.contrastive_loss_fn,
+                regression_loss_fn=objs.regression_loss_fn,
+                reg_weight=objs.reg_weight,
+                use_contrastive=objs.use_contrastive,
+                device=device,
+            )
             test_metrics = evaluate_regression_metrics_with_per_dim(
-                model=objs.model,
+                model=test_eval_model,
                 data_loader=objs.test_loader,
                 device=device,
                 r_aggregation=r_aggregation,
@@ -845,7 +961,7 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
                     test_top5_count,
                     test_total,
                 ) = validate_nn_consistency(
-                    model=objs.model,
+                    model=test_eval_model,
                     val_loader=objs.test_loader,
                     device=device,
                 )
