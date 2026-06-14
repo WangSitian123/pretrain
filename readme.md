@@ -113,7 +113,7 @@ support 样本不参与最终测试指标。微调阶段固定只使用回归损
 
 ## visualization
 
-- `visualization.cache_dir`：可视化缓存目录。metric history 和热力图距离缓存都基于该目录生成默认缓存路径。
+- `visualization.cache_dir`：可视化辅助目录。当前训练和 eval 不再保存 metric history JSON 或热力图距离缓存。
 
 ## visualization.heatmap
 
@@ -126,19 +126,18 @@ support 样本不参与最终测试指标。微调阶段固定只使用回归损
 - `visualization.heatmap.output_dir`：热力图输出目录。
 - `visualization.heatmap.max_samples`：绘制热力图时最多使用的样本数。
 - `visualization.heatmap.sampling`：热力图抽样方式，支持 `stratified_by_trial` 和 `random`。
-- `visualization.heatmap.use_cache`：是否优先读取已有热力图距离缓存。
-- `visualization.heatmap.cache_file`：手动指定热力图距离缓存文件；为空时使用默认命名。
 - `visualization.heatmap.cmap`：热力图 colormap。
 - `visualization.heatmap.dpi`：热力图输出分辨率。
+- 热力图每次即时计算距离矩阵并保存 PNG，不读取或保存 `.npz` 距离缓存。
 
 ## visualization.metric_curve
 
 - `visualization.metric_curve.enabled`：是否绘制指标曲线。
 - `visualization.metric_curve.output_dir`：指标曲线输出目录。
-- `visualization.metric_curve.use_cache`：是否优先从 metric history 缓存读取后绘图。
 - `visualization.metric_curve.dpi`：指标曲线输出分辨率。
 - `visualization.metric_curve.plot_avg_regression_curve`：是否绘制平均回归指标曲线。
 - `visualization.metric_curve.plot_per_dim_regression_curve`：是否绘制分维度回归指标曲线。
+- 指标曲线只绘制当前运行中已有的数据；eval 模式重新加载 checkpoint 计算指标，不依赖缓存，不绘制 loss 曲线。
 
 # 运行脚本
 
@@ -159,7 +158,7 @@ support 样本不参与最终测试指标。微调阶段固定只使用回归损
 - 每个 epoch 会输出训练损失和验证指标。
 - 按 `val.best_metric` 选择出的最佳 epoch 会保存为 `best_epoch.pt`。
 - `train_val_test` 或 `cross_subject` 有测试集时，训练结束后会加载 `best_epoch.pt` 在测试集上输出回归指标和测试集 top1/top5。
-- 最终测试结果会写入 metric history JSON，包含 `best_epoch`、`best_metric_name`、`best_metric_value` 和 `test_*` 字段。
+- 终端输出会保存到 `vis/output/{ckpt_dir名}.txt`，其中包含训练过程、eval 过程和最终测试摘要。
 
 # 常见配置建议
 

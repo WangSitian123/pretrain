@@ -1,4 +1,3 @@
-import json
 import os
 import warnings
 from dataclasses import dataclass
@@ -15,11 +14,11 @@ from .data_pipeline import build_valid_mask_from_trial_uid
 from .metrics_and_eval import EMOTION_DIM_NAMES
 
 
-# 线粗细（line width）
+# line width
 CURVE_LINE_WIDTH = 1
-# 点大小（marker size）
+# marker size
 CURVE_MARKER_SIZE = 1.0
-# 纵轴上下边界扩展比例（相对当前 min-max）
+# Expansion ratio of the upper and lower boundaries of the vertical axis (relative to the current min-max)
 CURVE_Y_PAD_RATIO = 0.08
 CURVE_FIG_WIDTH = 10
 CURVE_FIG_PANEL_HEIGHT = 4
@@ -59,8 +58,6 @@ def get_vis_cfg(cfg: Dict) -> Dict[str, Any]:
             "sampling": str(heat.get("sampling", "stratified_by_trial")),
             "cmap": str(heat.get("cmap", "viridis")),
             "dpi": int(heat.get("dpi", 300)),
-            "use_cache": bool(heat.get("use_cache", True)),
-            "cache_file": str(heat.get("cache_file", "")),
             "mark_subjects": bool(heat.get("mark_subjects", True)),
             "subject_bar_palette": str(heat.get("subject_bar_palette", "tab20")),
             "subject_bar_thickness": float(heat.get("subject_bar_thickness", 0.02)),
@@ -70,7 +67,6 @@ def get_vis_cfg(cfg: Dict) -> Dict[str, Any]:
             "enabled": bool(curve.get("enabled", False)),
             "output_dir": str(curve.get("output_dir", os.path.join("vis", "metric_curve"))),
             "dpi": int(curve.get("dpi", 300)),
-            "use_cache": bool(curve.get("use_cache", False)),
             "plot_avg_regression_curve": bool(curve.get("plot_avg_regression_curve", True)),
             "plot_per_dim_regression_curve": bool(curve.get("plot_per_dim_regression_curve", True)),
         },
@@ -142,7 +138,7 @@ def subsample_indices_by_trial(
         return torch.empty(0, dtype=torch.long)
 
     rng = np.random.default_rng(seed)
-    if sampling == "random": # 无放回随机选 max_samples 个索引
+    if sampling == "random": # Randomly select max samples of the index without putting back
         chosen = rng.choice(n, size=sample_count, replace=False)
         return torch.tensor(chosen, dtype=torch.long)
 
@@ -355,38 +351,6 @@ def build_heatmap_static_context(cfg: Dict, train_bank_loader: Any, val_loader: 
     )
 
 
-def get_metric_cache_path(cfg: Dict) -> str:
-    vis_cfg = get_vis_cfg(cfg)
-    cache_dir = str(vis_cfg["cache_dir"])
-    _ensure_dir(cache_dir)
-    ckpt_tag = os.path.basename(os.path.normpath(cfg["train"]["ckpt_dir"]))
-    return os.path.join(cache_dir, f"{ckpt_tag}_metric_history.json")
-
-
-def _to_float_history_value(value: Any) -> Any:
-    if isinstance(value, list):
-        return [_to_float_history_value(v) for v in value]
-    if isinstance(value, str):
-        return value
-    if value is None:
-        return None
-    return float(value)
-
-
-def save_metric_history(cache_path: str, history: Dict[str, Any]) -> None:
-    payload: Dict[str, Any] = {}
-    for k, v in history.items():
-        payload[k] = _to_float_history_value(v)
-    with open(cache_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-
-
-def load_metric_history(cache_path: str) -> Dict[str, Any]:
-    with open(cache_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    return cast(Dict[str, Any], data)
-
-
 def _padded_ylim_from_series(series: List[Tuple[str, np.ndarray]]) -> Optional[Tuple[float, float]]:
     finite_vals: List[np.ndarray] = []
     for _, values in series:
@@ -440,6 +404,13 @@ def _build_curve_filename(ckpt_tag: str, n_epochs: int, suffix: str) -> str:
     return f"{ckpt_tag}_epochs_{n_epochs}_{suffix}.png"
 
 
+def _as_1d_epoch_history(history: Dict[str, Any], key: str, n_epochs: int) -> np.ndarray:
+    arr = np.asarray(history.get(key, []), dtype=np.float32)
+    if arr.ndim != 1 or arr.shape[0] != n_epochs:
+        return np.empty((0,), dtype=np.float32)
+    return arr
+
+
 def _as_2d_history(history: Dict[str, Any], key: str) -> np.ndarray:
     values = history.get(key, [])
     arr = np.asarray(values, dtype=np.float32)
@@ -448,6 +419,8 @@ def _as_2d_history(history: Dict[str, Any], key: str) -> np.ndarray:
     if arr.ndim == 1:
         if arr.shape[0] == len(EMOTION_DIM_NAMES):
             return arr.reshape(1, -1)
+        return np.empty((0, len(EMOTION_DIM_NAMES)), dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[1] != len(EMOTION_DIM_NAMES):
         return np.empty((0, len(EMOTION_DIM_NAMES)), dtype=np.float32)
     return arr
 
@@ -473,23 +446,24 @@ def _plot_regression_avg_curves(
         (
             "R2",
             [
-                ("train_r2", np.asarray(history.get("train_r2", []), dtype=np.float32)),
-                ("val_r2", np.asarray(history.get("val_r2", []), dtype=np.float32)),
+                ("train_r2", _as_1d_epoch_history(history, "train_r2", n_epochs)),
+                ("val_r2", _as_1d_epoch_history(history, "val_r2", n_epochs)),
             ],
         ),
         (
             "R",
             [
-                ("train_r", np.asarray(history.get("train_r", []), dtype=np.float32)),
-                ("val_r", np.asarray(history.get("val_r", []), dtype=np.float32)),
+                ("train_r", _as_1d_epoch_history(history, "train_r", n_epochs)),
+                ("val_r", _as_1d_epoch_history(history, "val_r", n_epochs)),
             ],
         ),
     ]
 
     reg_used: List[Tuple[str, List[Tuple[str, np.ndarray]]]] = []
     for title, series in reg_panels:
-        if any(np.any(np.isfinite(vals)) for _, vals in series):
-            reg_used.append((title, series))
+        usable_series = [(name, vals) for name, vals in series if vals.shape[0] == n_epochs]
+        if any(np.any(np.isfinite(vals)) for _, vals in usable_series):
+            reg_used.append((title, usable_series))
 
     if not reg_used:
         return None
@@ -517,56 +491,6 @@ def _plot_regression_avg_curves(
     return out_path
 
 
-def _plot_loss_curves(
-    out_dir: str,
-    ckpt_tag: str,
-    ckpt_name: str,
-    epochs: np.ndarray,
-    n_epochs: int,
-    history: Dict[str, Any],
-    dpi: int,
-) -> str:
-    loss_panels: List[Tuple[str, List[Tuple[str, np.ndarray]]]] = [
-        (
-            "Train Loss",
-            [
-                ("train_total_loss", np.asarray(history["train_total_loss"], dtype=np.float32)),
-                ("train_contrastive_loss", np.asarray(history["train_contrastive_loss"], dtype=np.float32)),
-                ("train_reg_loss", np.asarray(history["train_reg_loss"], dtype=np.float32)),
-            ],
-        ),
-        (
-            "Accuracy",
-            [
-                ("top1", np.asarray(history.get("top1", []), dtype=np.float32)),
-                ("top5", np.asarray(history.get("top5", []), dtype=np.float32)),
-            ],
-        ),
-    ]
-
-    fig, axes = plt.subplots(
-        len(loss_panels),
-        1,
-        figsize=(CURVE_FIG_WIDTH, CURVE_FIG_PANEL_HEIGHT * len(loss_panels)),
-        sharex=True,
-    )
-    if len(loss_panels) == 1:
-        axes = [axes]
-    for ax, (panel_title, panel_series) in zip(axes, loss_panels):
-        _plot_lines(ax, epochs, panel_series)
-        ax.set_ylabel(panel_title, fontsize=CURVE_AXIS_LABEL_FONT_SIZE)
-        ax.grid(alpha=0.25)
-        auto_ylim = _padded_ylim_from_series(panel_series)
-        if auto_ylim is not None:
-            ax.set_ylim(*auto_ylim)
-    _style_curve_axes(cast(List[Any], axes), f"Distance Head | ckpt={ckpt_name}")
-
-    out_path = os.path.join(out_dir, _build_curve_filename(ckpt_tag, n_epochs, "distance_curves"))
-    fig.savefig(out_path, dpi=dpi, bbox_inches="tight")
-    plt.close(fig)
-    return out_path
-
-
 def _plot_regression_per_dim_curves(
     out_dir: str,
     ckpt_tag: str,
@@ -580,23 +504,32 @@ def _plot_regression_per_dim_curves(
     val_r2_per_dim = _as_2d_history(history, "val_r2_per_dim")
     train_r_per_dim = _as_2d_history(history, "train_r_per_dim")
     val_r_per_dim = _as_2d_history(history, "val_r_per_dim")
-    if (
-        train_r2_per_dim.shape[0] == 0
-        and val_r2_per_dim.shape[0] == 0
-        and train_r_per_dim.shape[0] == 0
-        and val_r_per_dim.shape[0] == 0
-    ):
-        return None
-
-    color_map = plt.get_cmap("tab20")
-    dim_colors = [color_map(idx / max(len(EMOTION_DIM_NAMES) - 1, 1)) for idx in range(len(EMOTION_DIM_NAMES))]
-    fig, axes = plt.subplots(2, 1, figsize=(CURVE_FIG_WIDTH, CURVE_FIG_PANEL_HEIGHT * 2), sharex=True)
-
     panel_specs = [
         ("R2", train_r2_per_dim, val_r2_per_dim),
         ("R", train_r_per_dim, val_r_per_dim),
     ]
-    for ax, (panel_title, train_arr, val_arr) in zip(axes, panel_specs):
+    usable_panels: List[Tuple[str, np.ndarray, np.ndarray]] = []
+    for panel_title, train_arr, val_arr in panel_specs:
+        has_train = train_arr.shape[0] == n_epochs and np.any(np.isfinite(train_arr))
+        has_val = val_arr.shape[0] == n_epochs and np.any(np.isfinite(val_arr))
+        if has_train or has_val:
+            usable_panels.append((panel_title, train_arr, val_arr))
+
+    if not usable_panels:
+        return None
+
+    color_map = plt.get_cmap("tab20")
+    dim_colors = [color_map(idx / max(len(EMOTION_DIM_NAMES) - 1, 1)) for idx in range(len(EMOTION_DIM_NAMES))]
+    fig, axes = plt.subplots(
+        len(usable_panels),
+        1,
+        figsize=(CURVE_FIG_WIDTH, CURVE_FIG_PANEL_HEIGHT * len(usable_panels)),
+        sharex=True,
+    )
+    if len(usable_panels) == 1:
+        axes = [axes]
+
+    for ax, (panel_title, train_arr, val_arr) in zip(axes, usable_panels):
         panel_series: List[Tuple[str, np.ndarray]] = []
         for dim_idx, dim_name in enumerate(EMOTION_DIM_NAMES):
             if train_arr.shape[0] == epochs.size:
@@ -636,13 +569,14 @@ def _plot_regression_per_dim_curves(
             ax.set_ylim(*auto_ylim)
         ax.set_ylabel(panel_title, fontsize=CURVE_AXIS_LABEL_FONT_SIZE)
         ax.grid(alpha=0.25)
-        ax.legend(
-            loc="center left",
-            bbox_to_anchor=(1.02, 0.5),
-            borderaxespad=0.0,
-            fontsize=CURVE_LEGEND_FONT_SIZE,
-            ncol=2,
-        )
+        if panel_series:
+            ax.legend(
+                loc="center left",
+                bbox_to_anchor=(1.02, 0.5),
+                borderaxespad=0.0,
+                fontsize=CURVE_LEGEND_FONT_SIZE,
+                ncol=2,
+            )
 
     _style_curve_axes(cast(List[Any], list(axes)), f"Regression Head Per-Dim | ckpt={ckpt_name}")
     out_path = os.path.join(out_dir, _build_curve_filename(ckpt_tag, n_epochs, "per_dim_regression_curves"))
@@ -669,16 +603,6 @@ def plot_metric_curves(
     n_epochs = int(epochs.size)
     ckpt_tag = os.path.basename(os.path.normpath(cfg["train"]["ckpt_dir"]))
     saved_paths: List[str] = []
-    dist_path = _plot_loss_curves(
-        out_dir=out_dir,
-        ckpt_tag=ckpt_tag,
-        ckpt_name=ckpt_name,
-        epochs=epochs,
-        n_epochs=n_epochs,
-        history=history,
-        dpi=int(curve_cfg["dpi"]),
-    )
-    saved_paths.append(dist_path)
 
     if bool(curve_cfg["plot_avg_regression_curve"]):
         avg_reg_path = _plot_regression_avg_curves(
@@ -722,17 +646,10 @@ def run_heatmap_visualization(
     ckpt_dir = str(cfg["train"]["ckpt_dir"])
     ckpt_tag = os.path.basename(os.path.normpath(ckpt_dir))
 
-    cache_path = str(heat_cfg["cache_file"])
-    if cache_path == "":
-        cache_path = os.path.join(str(vis_cfg["cache_dir"]), f"{ckpt_tag}_epoch_{epoch}_dist_cache.npz")
-    _ensure_dir(os.path.dirname(cache_path))
-
     p1 = os.path.join(out_dir, f"{ckpt_tag}_epoch_{epoch}_train_label_dist.png")
     p2 = os.path.join(out_dir, f"{ckpt_tag}_epoch_{epoch}_val_label_dist.png")
     p3 = os.path.join(out_dir, f"{ckpt_tag}_epoch_{epoch}_train_embedding_dist.png")
     p4 = os.path.join(out_dir, f"{ckpt_tag}_epoch_{epoch}_val_embedding_dist.png")
-
-    cache_hit = bool(heat_cfg["use_cache"]) and os.path.exists(cache_path)
 
     if bool(heat_cfg["mark_subjects"]):
         train_sub_s: Any = context.train_sub_sorted
@@ -744,30 +661,13 @@ def run_heatmap_visualization(
     train_label_dist = context.train_label_dist
     val_label_dist = context.val_label_dist
 
-    if cache_hit: # 加载缓存的距离矩阵
-        cached = np.load(cache_path)
-        train_emb_dist = cached["train_emb_dist"]
-        val_emb_dist = cached["val_emb_dist"]
-        
-    else: # 直接计算
-        device = torch.device(cfg["train"]["device"])
-
-        z_train, _, _, _, _ = collect_embeddings_labels_trial(model, context.train_bank_loader, device)
-        z_val, _, _, _, _ = collect_embeddings_labels_trial(model, context.val_loader, device)
-        train_z_s = z_train[context.train_idx][context.train_order]
-        val_z_s = z_val[context.val_idx][context.val_order]
-
-        # 计算成对欧氏距离（并用 trial mask 屏蔽无效对）
-        train_emb_dist = masked_pairwise_distance(train_z_s, context.train_t_sorted)
-        val_emb_dist = masked_pairwise_distance(val_z_s, context.val_t_sorted)
-
-        np.savez_compressed(
-            cache_path,
-            train_label_dist=train_label_dist,
-            val_label_dist=val_label_dist,
-            train_emb_dist=train_emb_dist,
-            val_emb_dist=val_emb_dist,
-        )
+    device = torch.device(cfg["train"]["device"])
+    z_train, _, _, _, _ = collect_embeddings_labels_trial(model, context.train_bank_loader, device)
+    z_val, _, _, _, _ = collect_embeddings_labels_trial(model, context.val_loader, device)
+    train_z_s = z_train[context.train_idx][context.train_order]
+    val_z_s = z_val[context.val_idx][context.val_order]
+    train_emb_dist = masked_pairwise_distance(train_z_s, context.train_t_sorted)
+    val_emb_dist = masked_pairwise_distance(val_z_s, context.val_t_sorted)
 
     label_vmin, label_vmax = finite_range([train_label_dist, val_label_dist])
     emb_vmin, emb_vmax = finite_range([train_emb_dist, val_emb_dist])
@@ -833,7 +733,6 @@ def run_heatmap_visualization(
         context.val_t_sorted,
     )
 
-    print(f"[Vis] cache: {cache_path}")
     print(f"[Vis] saved: {p1}")
     print(f"[Vis] saved: {p2}")
     print(f"[Vis] saved: {p3}")

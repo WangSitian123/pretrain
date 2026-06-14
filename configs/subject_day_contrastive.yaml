@@ -71,14 +71,11 @@ visualization:
     output_dir: "/mnt/dataset2/sitian/code_dataset2/pretrain/vis/dis_hmap"
     max_samples: 512
     sampling: "stratified_by_trial" # "stratified_by_trial" 按 trial 分层抽样 / "random"
-    use_cache: true
-    cache_file: "" # 为空时默认使用 visualization.cache_dir/{ckpt_dir名}_epoch_{epoch}_dist_cache.npz
     cmap: "viridis"
     dpi: 300
   metric_curve:
     enabled: true
     output_dir: "/mnt/dataset2/sitian/code_dataset2/pretrain/vis/metric_curve"
-    use_cache: true
     dpi: 300
     plot_avg_regression_curve: true
     plot_per_dim_regression_curve: true

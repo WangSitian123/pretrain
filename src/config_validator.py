@@ -35,13 +35,6 @@ def _normalize_nonempty_string(section: Dict[str, Any], key: str, path: str) -> 
     section[key] = value
 
 
-def _normalize_string(section: Dict[str, Any], key: str, path: str) -> None:
-    raw_value = section[key]
-    if not isinstance(raw_value, str):
-        raise ValueError(f"{path} must be a string, got {type(raw_value).__name__}")
-    section[key] = raw_value.strip()
-
-
 def _normalize_train_device(cfg: Dict) -> None:
     raw_device = cfg["train"]["device"]
     if not isinstance(raw_device, str):
@@ -140,11 +133,6 @@ def validate_config_options(cfg: Dict) -> None:
         cfg["visualization"]["heatmap"],
         "output_dir",
         "visualization.heatmap.output_dir",
-    )
-    _normalize_string(
-        cfg["visualization"]["heatmap"],
-        "cache_file",
-        "visualization.heatmap.cache_file",
     )
     _normalize_nonempty_string(cfg["visualization"]["heatmap"], "cmap", "visualization.heatmap.cmap")
     _normalize_nonempty_string(

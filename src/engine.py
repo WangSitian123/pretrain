@@ -22,11 +22,8 @@ from .metrics_and_eval import (
 from .modeling import SubjectDayConditionedContrastiveModel, SupervisedContrastiveEuclideanLoss
 from .vis import (
     build_heatmap_static_context,
-    get_metric_cache_path,
-    load_metric_history,
     plot_metric_curves,
     run_heatmap_visualization,
-    save_metric_history,
 )
 
 @dataclass
@@ -434,7 +431,6 @@ def run_training_from_config(cfg: Dict, data_context: PreparedData) -> Dict[str,
     ckpt_save_interval = int(cfg["train"]["ckpt_save_interval"])
     heat_enabled = bool(heat_cfg["enabled"])
     curve_enabled = bool(curve_cfg.get("enabled", False))
-    curve_use_cache = bool(curve_cfg.get("use_cache", False))
     best_metric_name = str(cfg.get("val", {}).get("best_metric", "avg_r")).strip().lower()
     r_aggregation = resolve_r_aggregation(cfg)
     use_contrastive_for_finetune = bool(cfg["loss"]["use_contrastive"])
@@ -471,47 +467,10 @@ def run_training_from_config(cfg: Dict, data_context: PreparedData) -> Dict[str,
         "val_invalid_r2_dim_indices": [],
         "best_metric_name": best_metric_name,
     }
-    metric_cache_path = get_metric_cache_path(cfg)
 
     if mode == "eval":
         print('mode == eval')
         ckpt_epochs = _list_checkpoint_epochs(str(cfg["train"]["ckpt_dir"]))
-        if not os.path.exists(metric_cache_path):
-            raise FileNotFoundError(
-                f"Metric cache not found at {metric_cache_path}. Re-run training to generate the new history format."
-            )
-        if curve_enabled and curve_use_cache and (not heat_enabled) and os.path.exists(metric_cache_path):
-            if not ckpt_epochs:
-                raise FileNotFoundError(
-                    f"No checkpoints found under {cfg['train']['ckpt_dir']} for cached curve plotting."
-                )
-            plot_history = load_metric_history(metric_cache_path)
-            final_ckpt_name = os.path.basename(ckpt_epochs[-1][1])
-            saved_curve_paths = plot_metric_curves(cfg, plot_history, mode, final_ckpt_name)
-            for curve_path in saved_curve_paths:
-                print(f"[Curve] saved: {curve_path}")
-            return {"summary_lines": [], "summary_metrics": {}}
-
-        cached_history = load_metric_history(metric_cache_path)
-        cached_epochs = np.asarray(cached_history["epochs"], dtype=np.float32)
-        cached_total_losses = np.asarray(cached_history["train_total_loss"], dtype=np.float32)
-        cached_contrastive_losses = np.asarray(cached_history["train_contrastive_loss"], dtype=np.float32)
-        cached_reg_losses = np.asarray(cached_history["train_reg_loss"], dtype=np.float32)
-        n_pairs = min(
-            cached_epochs.size,
-            cached_total_losses.size,
-            cached_contrastive_losses.size,
-            cached_reg_losses.size,
-        )
-        cached_loss_by_epoch: Dict[int, EpochLosses] = {}
-        for idx in range(int(n_pairs)):
-            ep = int(cached_epochs[idx])
-            cached_loss_by_epoch[ep] = EpochLosses(
-                total=float(cached_total_losses[idx]),
-                contrastive=float(cached_contrastive_losses[idx]),
-                regression=float(cached_reg_losses[idx]),
-            )
-
         (
             _train_loader,
             train_bank_loader,
@@ -546,15 +505,7 @@ def run_training_from_config(cfg: Dict, data_context: PreparedData) -> Dict[str,
                 use_contrastive=use_contrastive_for_finetune,
                 device=device,
             )
-            if epoch not in cached_loss_by_epoch:
-                raise KeyError(
-                    f"Metric cache {metric_cache_path} is missing epoch {epoch} loss entries in the new format."
-                )
-            epoch_losses = cached_loss_by_epoch[epoch]
             metric_history["epochs"].append(float(epoch))
-            metric_history["train_total_loss"].append(float(epoch_losses.total))
-            metric_history["train_contrastive_loss"].append(float(epoch_losses.contrastive))
-            metric_history["train_reg_loss"].append(float(epoch_losses.regression))
 
             (
                 val_acc_top1,
@@ -570,10 +521,7 @@ def run_training_from_config(cfg: Dict, data_context: PreparedData) -> Dict[str,
             metric_history["top1"].append(float(val_acc_top1))
             metric_history["top5"].append(float(val_acc_top5))
             print(
-                f"Epoch {epoch} | train_total_loss={epoch_losses.total:.6f} "
-                f"| train_contrastive_loss={epoch_losses.contrastive:.6f} "
-                f"| train_reg_loss={epoch_losses.regression:.6f} "
-                f"| top1={val_acc_top1:.6f} ({val_top1_count}/{val_total}) "
+                f"Epoch {epoch} | top1={val_acc_top1:.6f} ({val_top1_count}/{val_total}) "
                 f"| top5={val_acc_top5:.6f} ({val_top5_count}/{val_total})"
             )
 
@@ -616,10 +564,7 @@ def run_training_from_config(cfg: Dict, data_context: PreparedData) -> Dict[str,
             metric_history["val_invalid_r_dim_indices"].append(list(cast(List[int], val_metrics["invalid_r_dim_indices"])))
             metric_history["val_invalid_r2_dim_indices"].append(list(cast(List[int], val_metrics["invalid_r2_dim_indices"])))
             print(
-                f"Epoch {epoch} | train_total_loss={epoch_losses.total:.6f} "
-                f"| train_contrastive_loss={epoch_losses.contrastive:.6f} "
-                f"| train_reg_loss={epoch_losses.regression:.6f} "
-                f"| train_mse={train_mse:.6f} | train_mae={train_mae:.6f} "
+                f"Epoch {epoch} | train_mse={train_mse:.6f} | train_mae={train_mae:.6f} "
                 f"| train_r2={train_r2:.6f} "
                 f"| train_avg_r={train_avg_r:.6f} | train_max_r={train_max_r:.6f}({train_max_dim_name}) "
                 f"| val_mse={val_mse:.6f} | val_mae={val_mae:.6f} | val_r2={val_r2:.6f} "
@@ -629,11 +574,9 @@ def run_training_from_config(cfg: Dict, data_context: PreparedData) -> Dict[str,
             if heat_enabled and ((epoch % vis_interval == 0) or (epoch == last_epoch)):
                 run_heatmap_visualization(cfg, epoch, context=heatmap_context, model=model)
 
-        save_metric_history(metric_cache_path, metric_history)
         if curve_enabled:
-            plot_history = load_metric_history(metric_cache_path) if curve_use_cache else metric_history
             final_ckpt_name = os.path.basename(ckpt_epochs[-1][1])
-            saved_curve_paths = plot_metric_curves(cfg, plot_history, mode, final_ckpt_name)
+            saved_curve_paths = plot_metric_curves(cfg, metric_history, mode, final_ckpt_name)
             for curve_path in saved_curve_paths:
                 print(f"[Curve] saved: {curve_path}")
 
@@ -922,10 +865,8 @@ def run_training_from_config(cfg: Dict, data_context: PreparedData) -> Dict[str,
             test_summary_lines.append(distance_summary_line)
             print(distance_summary_line)
 
-    save_metric_history(metric_cache_path, metric_history)
     if curve_enabled:
-        plot_history = load_metric_history(metric_cache_path) if curve_use_cache else metric_history
-        saved_curve_paths = plot_metric_curves(cfg, plot_history, mode, f"epoch_{total_epochs}.pt")
+        saved_curve_paths = plot_metric_curves(cfg, metric_history, mode, f"epoch_{total_epochs}.pt")
         for curve_path in saved_curve_paths:
             print(f"[Curve] saved: {curve_path}")
     return {"summary_lines": test_summary_lines, "summary_metrics": test_summary_metrics}
