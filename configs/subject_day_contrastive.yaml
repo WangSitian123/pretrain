@@ -48,12 +48,11 @@ train:
   lr: 0.0001
   weight_decay: 0.0001
   epochs: 100
-  ckpt_save_interval: 1
+  ckpt_save_interval: 20
   mode: "train" # "train" / "eval"
   ckpt_dir: "/mnt/dataset2/sitian/code_dataset2/pretrain/ckpt/6l_7tf_norm_wo_contr_shared_emb" # train 保存到该目录，eval 从该目录读取 .pt
 
 val:
-  head: "both" # "distance" / "regression" / "both"
   best_metric: "avg_r" # "avg_r" / "mae" / "rmse"
   r_aggregation: "pooled" # "pooled" / "per_subject_mean"
   batch_size: 256

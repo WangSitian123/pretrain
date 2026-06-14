@@ -37,7 +37,7 @@ sub_1.h5
   - `cross_subject`：跨被试划分。当前 `leave_subject_id` 对应的被试作为测试集；原始被试序列中的后一个被试作为验证集；其余被试作为训练集。若最后一个被试作为测试集，则验证集回到第一个被试。
 - `split.split_mode`：集合数量。
   - `train_val`：只划分训练集和验证集，比例由 `train_ratio:val_ratio` 的相对比例决定。
-  - `train_val_test`：划分训练集、验证集和测试集，比例由 `train_ratio:val_ratio:test_ratio` 的相对比例决定。默认 `0.6:0.2:0.2`。
+  - `train_val_test`：划分训练集、验证集和测试集。`within_subject` 下每个 `(subject, day)` 组会优先保证 train/val/test 各至少 1 个 trial，剩余 trial 分给 train；因此小 trial 组不会严格保持 `train_ratio:val_ratio:test_ratio`。默认 `0.6:0.2:0.2`。
 - `split.train_ratio`：训练集比例。`within_subject` 中作用于每个 `(subject, day)` 组内的 trial；`train_val` 模式下与 `val_ratio` 共同决定相对比例。
 - `split.val_ratio`：验证集比例。`within_subject` 中作用于每个 `(subject, day)` 组内的 trial；`train_val_test` 模式下默认是 0.2。
 - `split.test_ratio`：测试集比例。只在 `within_subject + train_val_test` 中用于 trial 划分；默认是 0.2。
@@ -100,7 +100,6 @@ support 样本不参与最终测试指标。微调阶段固定只使用回归损
 
 ## val
 
-- `val.head`：验证指标类型，支持 `distance`、`regression`、`both`。
 - `val.best_metric`：选择 best epoch 的验证集回归指标，支持：
   - `avg_r`：平均 Pearson 相关系数，越大越好。
   - `mae`：平均绝对误差，越小越好。
@@ -159,7 +158,7 @@ support 样本不参与最终测试指标。微调阶段固定只使用回归损
 
 - 每个 epoch 会输出训练损失和验证指标。
 - 按 `val.best_metric` 选择出的最佳 epoch 会保存为 `best_epoch.pt`。
-- `train_val_test` 或 `cross_subject` 有测试集时，训练结束后会加载 `best_epoch.pt` 在测试集上输出回归指标；若 `val.head` 为 `distance` 或 `both`，还会输出测试集 top1/top5。
+- `train_val_test` 或 `cross_subject` 有测试集时，训练结束后会加载 `best_epoch.pt` 在测试集上输出回归指标和测试集 top1/top5。
 - 最终测试结果会写入 metric history JSON，包含 `best_epoch`、`best_metric_name`、`best_metric_value` 和 `test_*` 字段。
 
 # 常见配置建议

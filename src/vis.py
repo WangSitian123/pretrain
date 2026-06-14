@@ -11,9 +11,8 @@ from matplotlib.colors import ListedColormap
 import numpy as np
 import torch
 
-from .data_pipeline import build_dataloaders_and_pairs, build_valid_mask_from_trial_uid
+from .data_pipeline import build_valid_mask_from_trial_uid
 from .metrics_and_eval import EMOTION_DIM_NAMES
-from .modeling import SubjectDayConditionedContrastiveModel
 
 
 # 线粗细（line width）
@@ -136,11 +135,15 @@ def subsample_indices_by_trial(
     seed: int,
     sampling: str,
 ) -> torch.Tensor:
+    sampling = str(sampling).strip().lower()
     n = int(trial_uid.shape[0])
+    sample_count = min(max_samples, n)
+    if sample_count == 0:
+        return torch.empty(0, dtype=torch.long)
 
     rng = np.random.default_rng(seed)
     if sampling == "random": # 无放回随机选 max_samples 个索引
-        chosen = rng.choice(n, size=max_samples, replace=False)
+        chosen = rng.choice(n, size=sample_count, replace=False)
         return torch.tensor(chosen, dtype=torch.long)
 
     uid_np = trial_uid.cpu().numpy()
@@ -156,7 +159,7 @@ def subsample_indices_by_trial(
     order = rng.permutation(unique_trials).tolist()
     selected: List[int] = []
 
-    while len(selected) < max_samples:
+    while len(selected) < sample_count:
         for t in order:
             tid = int(t)
             p = ptr[tid]
@@ -164,10 +167,10 @@ def subsample_indices_by_trial(
             if p < len(arr):
                 selected.append(int(arr[p]))
                 ptr[tid] = p + 1
-                if len(selected) >= max_samples:
+                if len(selected) >= sample_count:
                     break
 
-    return torch.tensor(selected[:max_samples], dtype=torch.long)
+    return torch.tensor(selected[:sample_count], dtype=torch.long)
 
 
 def build_sort_order(sub_id: torch.Tensor, trial_uid: torch.Tensor, local_idx: torch.Tensor) -> torch.Tensor:
@@ -709,8 +712,8 @@ def plot_metric_curves(
 def run_heatmap_visualization(
     cfg: Dict,
     epoch: int,
-    context: Optional[HeatmapStaticContext] = None,
-    model: Optional[torch.nn.Module] = None,
+    context: HeatmapStaticContext,
+    model: torch.nn.Module,
 ) -> List[str]:
     vis_cfg = get_vis_cfg(cfg)
     heat_cfg = cast(Dict[str, Any], vis_cfg["heatmap"])
@@ -731,10 +734,6 @@ def run_heatmap_visualization(
 
     cache_hit = bool(heat_cfg["use_cache"]) and os.path.exists(cache_path)
 
-    if context is None:
-        _, train_bank_loader, val_loader, _, _, _, _, _ = build_dataloaders_and_pairs(cfg, build_pairs=False)
-        context = build_heatmap_static_context(cfg, train_bank_loader, val_loader)
-
     if bool(heat_cfg["mark_subjects"]):
         train_sub_s: Any = context.train_sub_sorted
         val_sub_s: Any = context.val_sub_sorted
@@ -753,14 +752,8 @@ def run_heatmap_visualization(
     else: # 直接计算
         device = torch.device(cfg["train"]["device"])
 
-        model_for_vis = model if model is not None else SubjectDayConditionedContrastiveModel(cfg).to(device)
-        if model is None:
-            ckpt_path = os.path.join(ckpt_dir, f"epoch_{epoch}.pt")
-            ckpt = torch.load(ckpt_path, map_location=device)
-            model_for_vis.load_state_dict(ckpt["model_state"], strict=False)
-
-        z_train, _, _, _, _ = collect_embeddings_labels_trial(model_for_vis, context.train_bank_loader, device)
-        z_val, _, _, _, _ = collect_embeddings_labels_trial(model_for_vis, context.val_loader, device)
+        z_train, _, _, _, _ = collect_embeddings_labels_trial(model, context.train_bank_loader, device)
+        z_val, _, _, _, _ = collect_embeddings_labels_trial(model, context.val_loader, device)
         train_z_s = z_train[context.train_idx][context.train_order]
         val_z_s = z_val[context.val_idx][context.val_order]
 

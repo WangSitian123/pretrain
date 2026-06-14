@@ -38,7 +38,6 @@ class PairSets:
 class PreparedData:
     loaded: LoadedData
     raw_subject_ids: List[int]
-    raw_day_ids: List[int]
     sub_map: Dict[int, int]
     day_map: Dict[Tuple[int, int], int]
 
@@ -129,17 +128,23 @@ def split_trials_per_subject_day(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     rng = np.random.default_rng(seed)
 
-    group_map: Dict[Tuple[int, int], List[int]] = {}
+    group_map: Dict[int, List[TrialMeta]] = {}
     for t in trials:
-        key = (t.sub_id, t.day_id)
-        group_map.setdefault(key, []).append(t.trial_uid)
+        group_map.setdefault(t.day_id, []).append(t)
 
     train_trial_uids: List[int] = []
     val_trial_uids: List[int] = []
     test_trial_uids: List[int] = []
 
-    for key in sorted(group_map.keys()):
-        trial_ids = np.asarray(group_map[key], dtype=np.int64)
+    for global_day_id in sorted(group_map.keys()):
+        group_trials = group_map[global_day_id]
+        sub_ids = sorted({int(t.sub_id) for t in group_trials})
+        if len(sub_ids) != 1:
+            raise ValueError(
+                f"Global day group {global_day_id} contains multiple mapped sub_id values: {sub_ids}"
+            )
+        mapped_sub_id = sub_ids[0]
+        trial_ids = np.asarray([t.trial_uid for t in group_trials], dtype=np.int64)
         perm = rng.permutation(len(trial_ids))
         trial_ids = trial_ids[perm]
 
@@ -147,10 +152,34 @@ def split_trials_per_subject_day(
             ratio_sum = train_ratio + val_ratio
             train_n = int(math.ceil((train_ratio / ratio_sum) * len(trial_ids)))
             val_n = len(trial_ids) - train_n
+            test_n = 0
         else:
-            ratio_sum = train_ratio + val_ratio + test_ratio
-            train_n = int(math.ceil((train_ratio / ratio_sum) * len(trial_ids)))
-            val_n = int(math.ceil((val_ratio / ratio_sum) * len(trial_ids)))
+            if len(trial_ids) < 3:
+                raise ValueError(
+                    "Insufficient trials for train_val_test split: "
+                    f"mapped_sub_id={mapped_sub_id}, global_day_id={global_day_id}, "
+                    f"trial_count={len(trial_ids)}"
+                )
+            val_n = 1
+            test_n = 1
+            train_n = len(trial_ids) - val_n - test_n
+
+        empty_splits: List[str] = []
+        if train_n <= 0:
+            empty_splits.append("train")
+        if val_n <= 0:
+            empty_splits.append("val")
+        if split_mode == "train_val_test" and test_n <= 0:
+            empty_splits.append("test")
+        if empty_splits:
+            raise ValueError(
+                "Empty split for subject-day group: "
+                f"empty_splits={empty_splits}, mapped_sub_id={mapped_sub_id}, "
+                f"global_day_id={global_day_id}, trial_count={len(trial_ids)}, "
+                f"split_mode={split_mode}, train_ratio={train_ratio}, "
+                f"val_ratio={val_ratio}, test_ratio={test_ratio}, "
+                f"train_n={train_n}, val_n={val_n}, test_n={test_n}"
+            )
 
         train_trial_uids.extend(trial_ids[:train_n].tolist())
         val_trial_uids.extend(trial_ids[train_n:train_n + val_n].tolist())
@@ -347,8 +376,6 @@ def prepare_data_context(cfg: Dict) -> PreparedData:
     sub_map = {int(v): i for i, v in enumerate(unique_sub.tolist())}
     loaded.sub_id = np.asarray([sub_map[int(v)] for v in loaded.sub_id], dtype=np.int64)
 
-    unique_day = np.unique(raw_day_per_sample)
-    raw_day_ids = [int(v) for v in unique_day.tolist()]
     subject_day_keys = sorted(
         {(int(sub_id), int(day_id)) for sub_id, day_id in zip(raw_sub_per_sample.tolist(), raw_day_per_sample.tolist())}
     )
@@ -373,7 +400,6 @@ def prepare_data_context(cfg: Dict) -> PreparedData:
     return PreparedData(
         loaded=loaded,
         raw_subject_ids=raw_subject_ids,
-        raw_day_ids=raw_day_ids,
         sub_map=sub_map,
         day_map=day_map,
     )
@@ -381,7 +407,7 @@ def prepare_data_context(cfg: Dict) -> PreparedData:
 
 def build_dataloaders_and_pairs(
     cfg: Dict,
-    data_context: Optional[PreparedData] = None,
+    data_context: PreparedData,
     build_pairs: bool = True,
 ) -> Tuple[
     DataLoader,
@@ -393,16 +419,13 @@ def build_dataloaders_and_pairs(
     Optional[FinetuneLoaders],
     Optional[FinetuneLoaders],
 ]:
-    if data_context is None:
-        data_context = prepare_data_context(cfg)
-    else:
-        cfg["data"]["num_subjects"] = int(len(data_context.raw_subject_ids))
-        cfg["data"]["num_days"] = int(len(data_context.day_map))
+    cfg["data"]["num_subjects"] = int(len(data_context.raw_subject_ids))
+    cfg["data"]["num_days"] = int(len(data_context.day_map))
 
     loaded = data_context.loaded
 
-    split_strategy = str(cfg["split"].get("strategy", "within_subject"))
-    split_mode = str(cfg["split"].get("split_mode", "train_val"))
+    split_strategy = str(cfg["split"].get("strategy", "within_subject")).strip().lower()
+    split_mode = str(cfg["split"].get("split_mode", "train_val")).strip().lower()
 
     if split_strategy == "cross_subject":
         raw_subject_ids = data_context.raw_subject_ids

@@ -17,7 +17,6 @@ from .metrics_and_eval import (
     compute_random_nn_baseline,
     evaluate_regression_metrics,
     evaluate_regression_metrics_with_per_dim,
-    get_val_heads,
     validate_nn_consistency,
 )
 from .modeling import SubjectDayConditionedContrastiveModel, SupervisedContrastiveEuclideanLoss
@@ -166,10 +165,7 @@ def refresh_memory_bank(
 
 
 def build_regression_loss_fn(cfg: Dict) -> nn.Module:
-    reg_type = str(cfg["loss"].get("reg_type", "mse")).strip().lower()
-    if reg_type == "mse":
-        return nn.MSELoss()
-    raise ValueError(f"Unsupported loss.reg_type: {reg_type}")
+    return nn.MSELoss()
 
 
 def _is_loso_finetune_parameter(name: str, condition_q_mode: str) -> bool:
@@ -177,9 +173,7 @@ def _is_loso_finetune_parameter(name: str, condition_q_mode: str) -> bool:
         return name.startswith("cond.subject_embed.") or name.startswith("cond.day_embed.")
     if condition_q_mode == "shared_subject_day":
         return name in {"cond.shared_subject_embed", "cond.shared_day_embed"}
-    if condition_q_mode == "token_self":
-        return name.startswith("encoder.") and ".q_proj." in name
-    raise ValueError(f"Unsupported model.condition_q_mode for LOSO finetune: {condition_q_mode}")
+    return name.startswith("encoder.") and ".q_proj." in name
 
 
 def configure_loso_finetune_parameters(model: nn.Module, cfg: Dict) -> List[str]:
@@ -323,7 +317,7 @@ def build_loso_finetuned_eval_model(
 def build_train_objects(
     cfg: Dict,
     device: torch.device,
-    data_context: Optional[PreparedData] = None,
+    data_context: PreparedData,
 ) -> TrainObjects:
     use_contrastive = cast(bool, cfg["loss"]["use_contrastive"])
     (
@@ -410,11 +404,7 @@ def resolve_r_aggregation(cfg: Dict) -> str:
     split_strategy = str(cfg["split"].get("strategy", "within_subject")).strip().lower()
     if split_strategy != "within_subject":
         return "pooled"
-
-    r_aggregation = str(cfg.get("val", {}).get("r_aggregation", "pooled")).strip().lower()
-    if r_aggregation not in {"pooled", "per_subject_mean"}:
-        raise ValueError(f"Unsupported val.r_aggregation: {r_aggregation}")
-    return r_aggregation
+    return str(cfg.get("val", {}).get("r_aggregation", "pooled")).strip().lower()
 
 
 def _append_test_regression_history(
@@ -432,12 +422,11 @@ def _append_test_regression_history(
     metric_history["test_invalid_r2_dim_indices"] = list(cast(List[int], test_metrics["invalid_r2_dim_indices"]))
 
 
-def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = None) -> Dict[str, Any]:
+def run_training_from_config(cfg: Dict, data_context: PreparedData) -> Dict[str, Any]:
     set_seed(cfg["split"]["seed"])
 
     device = resolve_train_device(cfg)
     mode = cfg["train"]["mode"]
-    val_heads = set(get_val_heads(cfg))
     vis_cfg = cast(Dict[str, Any], cfg["visualization"])
     heat_cfg = cast(Dict[str, Any], vis_cfg["heatmap"])
     curve_cfg = cast(Dict[str, Any], vis_cfg["metric_curve"])
@@ -567,93 +556,75 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
             metric_history["train_contrastive_loss"].append(float(epoch_losses.contrastive))
             metric_history["train_reg_loss"].append(float(epoch_losses.regression))
 
-            if "distance" in val_heads:
-                (
-                    val_acc_top1,
-                    val_acc_top5,
-                    val_top1_count,
-                    val_top5_count,
-                    val_total,
-                ) = validate_nn_consistency(
-                    model=val_eval_model,
-                    val_loader=val_loader,
-                    device=device,
-                )
-                metric_history["top1"].append(float(val_acc_top1))
-                metric_history["top5"].append(float(val_acc_top5))
-                print(
-                    f"Epoch {epoch} | train_total_loss={epoch_losses.total:.6f} "
-                    f"| train_contrastive_loss={epoch_losses.contrastive:.6f} "
-                    f"| train_reg_loss={epoch_losses.regression:.6f} "
-                    f"| top1={val_acc_top1:.6f} ({val_top1_count}/{val_total}) "
-                    f"| top5={val_acc_top5:.6f} ({val_top5_count}/{val_total})"
-                )
-            else:
-                metric_history["top1"].append(np.nan)
-                metric_history["top5"].append(np.nan)
+            (
+                val_acc_top1,
+                val_acc_top5,
+                val_top1_count,
+                val_top5_count,
+                val_total,
+            ) = validate_nn_consistency(
+                model=val_eval_model,
+                val_loader=val_loader,
+                device=device,
+            )
+            metric_history["top1"].append(float(val_acc_top1))
+            metric_history["top5"].append(float(val_acc_top5))
+            print(
+                f"Epoch {epoch} | train_total_loss={epoch_losses.total:.6f} "
+                f"| train_contrastive_loss={epoch_losses.contrastive:.6f} "
+                f"| train_reg_loss={epoch_losses.regression:.6f} "
+                f"| top1={val_acc_top1:.6f} ({val_top1_count}/{val_total}) "
+                f"| top5={val_acc_top5:.6f} ({val_top5_count}/{val_total})"
+            )
 
-            if "regression" in val_heads:
-                train_metrics = evaluate_regression_metrics_with_per_dim(
-                    model=model,
-                    data_loader=train_bank_loader,
-                    device=device,
-                    r_aggregation=r_aggregation,
-                )
-                val_metrics = evaluate_regression_metrics_with_per_dim(
-                    model=val_eval_model,
-                    data_loader=val_loader,
-                    device=device,
-                    r_aggregation=r_aggregation,
-                )
-                train_mse = float(cast(float, train_metrics["mse"]))
-                train_mae = float(cast(float, train_metrics["mae"]))
-                train_r2 = float(cast(float, train_metrics["avg_r2"]))
-                train_avg_r = float(cast(float, train_metrics["avg_r"]))
-                train_max_r = float(cast(float, train_metrics["max_r"]))
-                train_max_dim_idx = int(cast(int, train_metrics["max_dim_idx"]))
-                val_mse = float(cast(float, val_metrics["mse"]))
-                val_mae = float(cast(float, val_metrics["mae"]))
-                val_r2 = float(cast(float, val_metrics["avg_r2"]))
-                val_avg_r = float(cast(float, val_metrics["avg_r"]))
-                val_max_r = float(cast(float, val_metrics["max_r"]))
-                val_max_dim_idx = int(cast(int, val_metrics["max_dim_idx"]))
-                train_max_dim_name = _resolve_dim_name(train_max_dim_idx)
-                val_max_dim_name = _resolve_dim_name(val_max_dim_idx)
-                metric_history["train_r2"].append(float(train_r2))
-                metric_history["train_r"].append(float(train_avg_r))
-                metric_history["val_r2"].append(float(val_r2))
-                metric_history["val_r"].append(float(val_avg_r))
-                metric_history["train_r2_per_dim"].append(cast(torch.Tensor, train_metrics["r2_per_dim"]).tolist())
-                metric_history["train_r_per_dim"].append(cast(torch.Tensor, train_metrics["r_per_dim"]).tolist())
-                metric_history["val_r2_per_dim"].append(cast(torch.Tensor, val_metrics["r2_per_dim"]).tolist())
-                metric_history["val_r_per_dim"].append(cast(torch.Tensor, val_metrics["r_per_dim"]).tolist())
-                metric_history["train_invalid_r_dim_indices"].append(list(cast(List[int], train_metrics["invalid_r_dim_indices"])))
-                metric_history["train_invalid_r2_dim_indices"].append(list(cast(List[int], train_metrics["invalid_r2_dim_indices"])))
-                metric_history["val_invalid_r_dim_indices"].append(list(cast(List[int], val_metrics["invalid_r_dim_indices"])))
-                metric_history["val_invalid_r2_dim_indices"].append(list(cast(List[int], val_metrics["invalid_r2_dim_indices"])))
-                print(
-                    f"Epoch {epoch} | train_total_loss={epoch_losses.total:.6f} "
-                    f"| train_contrastive_loss={epoch_losses.contrastive:.6f} "
-                    f"| train_reg_loss={epoch_losses.regression:.6f} "
-                    f"| train_mse={train_mse:.6f} | train_mae={train_mae:.6f} "
-                    f"| train_r2={train_r2:.6f} "
-                    f"| train_avg_r={train_avg_r:.6f} | train_max_r={train_max_r:.6f}({train_max_dim_name}) "
-                    f"| val_mse={val_mse:.6f} | val_mae={val_mae:.6f} | val_r2={val_r2:.6f} "
-                    f"| val_avg_r={val_avg_r:.6f} | val_max_r={val_max_r:.6f}({val_max_dim_name})"
-                )
-            else:
-                metric_history["train_r2"].append(np.nan)
-                metric_history["train_r"].append(np.nan)
-                metric_history["val_r2"].append(np.nan)
-                metric_history["val_r"].append(np.nan)
-                metric_history["train_r2_per_dim"].append([float(np.nan)] * len(EMOTION_DIM_NAMES))
-                metric_history["train_r_per_dim"].append([float(np.nan)] * len(EMOTION_DIM_NAMES))
-                metric_history["val_r2_per_dim"].append([float(np.nan)] * len(EMOTION_DIM_NAMES))
-                metric_history["val_r_per_dim"].append([float(np.nan)] * len(EMOTION_DIM_NAMES))
-                metric_history["train_invalid_r_dim_indices"].append([])
-                metric_history["train_invalid_r2_dim_indices"].append([])
-                metric_history["val_invalid_r_dim_indices"].append([])
-                metric_history["val_invalid_r2_dim_indices"].append([])
+            train_metrics = evaluate_regression_metrics_with_per_dim(
+                model=model,
+                data_loader=train_bank_loader,
+                device=device,
+                r_aggregation=r_aggregation,
+            )
+            val_metrics = evaluate_regression_metrics_with_per_dim(
+                model=val_eval_model,
+                data_loader=val_loader,
+                device=device,
+                r_aggregation=r_aggregation,
+            )
+            train_mse = float(cast(float, train_metrics["mse"]))
+            train_mae = float(cast(float, train_metrics["mae"]))
+            train_r2 = float(cast(float, train_metrics["avg_r2"]))
+            train_avg_r = float(cast(float, train_metrics["avg_r"]))
+            train_max_r = float(cast(float, train_metrics["max_r"]))
+            train_max_dim_idx = int(cast(int, train_metrics["max_dim_idx"]))
+            val_mse = float(cast(float, val_metrics["mse"]))
+            val_mae = float(cast(float, val_metrics["mae"]))
+            val_r2 = float(cast(float, val_metrics["avg_r2"]))
+            val_avg_r = float(cast(float, val_metrics["avg_r"]))
+            val_max_r = float(cast(float, val_metrics["max_r"]))
+            val_max_dim_idx = int(cast(int, val_metrics["max_dim_idx"]))
+            train_max_dim_name = _resolve_dim_name(train_max_dim_idx)
+            val_max_dim_name = _resolve_dim_name(val_max_dim_idx)
+            metric_history["train_r2"].append(float(train_r2))
+            metric_history["train_r"].append(float(train_avg_r))
+            metric_history["val_r2"].append(float(val_r2))
+            metric_history["val_r"].append(float(val_avg_r))
+            metric_history["train_r2_per_dim"].append(cast(torch.Tensor, train_metrics["r2_per_dim"]).tolist())
+            metric_history["train_r_per_dim"].append(cast(torch.Tensor, train_metrics["r_per_dim"]).tolist())
+            metric_history["val_r2_per_dim"].append(cast(torch.Tensor, val_metrics["r2_per_dim"]).tolist())
+            metric_history["val_r_per_dim"].append(cast(torch.Tensor, val_metrics["r_per_dim"]).tolist())
+            metric_history["train_invalid_r_dim_indices"].append(list(cast(List[int], train_metrics["invalid_r_dim_indices"])))
+            metric_history["train_invalid_r2_dim_indices"].append(list(cast(List[int], train_metrics["invalid_r2_dim_indices"])))
+            metric_history["val_invalid_r_dim_indices"].append(list(cast(List[int], val_metrics["invalid_r_dim_indices"])))
+            metric_history["val_invalid_r2_dim_indices"].append(list(cast(List[int], val_metrics["invalid_r2_dim_indices"])))
+            print(
+                f"Epoch {epoch} | train_total_loss={epoch_losses.total:.6f} "
+                f"| train_contrastive_loss={epoch_losses.contrastive:.6f} "
+                f"| train_reg_loss={epoch_losses.regression:.6f} "
+                f"| train_mse={train_mse:.6f} | train_mae={train_mae:.6f} "
+                f"| train_r2={train_r2:.6f} "
+                f"| train_avg_r={train_avg_r:.6f} | train_max_r={train_max_r:.6f}({train_max_dim_name}) "
+                f"| val_mse={val_mse:.6f} | val_mae={val_mae:.6f} | val_r2={val_r2:.6f} "
+                f"| val_avg_r={val_avg_r:.6f} | val_max_r={val_max_r:.6f}({val_max_dim_name})"
+            )
 
             if heat_enabled and ((epoch % vis_interval == 0) or (epoch == last_epoch)):
                 run_heatmap_visualization(cfg, epoch, context=heatmap_context, model=model)
@@ -671,48 +642,46 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
     objs = build_train_objects(cfg=cfg, device=device, data_context=data_context)
     heatmap_context = build_heatmap_static_context(cfg, objs.train_bank_loader, objs.val_loader) if heat_enabled else None
 
-    if "distance" in val_heads:
-        y_val, trial_uid_val = collect_labels_from_loader(objs.val_loader)
-        n_val = int(y_val.shape[0])
-        random_baseline = compute_random_nn_baseline(y_val, trial_uid_val)
-        (
-            untrained_baseline_top1,
-            untrained_baseline_top5,
-            untrained_top1_count,
-            untrained_top5_count,
-            untrained_total,
-        ) = validate_nn_consistency(
-            model=objs.model,
-            val_loader=objs.val_loader,
-            device=device,
-        )
-        print(f"Random baseline (val_nn_consistency)={random_baseline:.6f} | n_val={n_val}")
-        print(
-            f"Untrained model baseline top1: {untrained_baseline_top1:.6f} ({untrained_top1_count}/{untrained_total}) "
-            f"| top5: {untrained_baseline_top5:.6f} ({untrained_top5_count}/{untrained_total})"
-        )
-    if "regression" in val_heads:
-        train_mse, train_mae, train_r2, train_avg_r, train_max_r, train_max_dim_idx = evaluate_regression_metrics(
-            model=objs.model,
-            data_loader=objs.train_bank_loader,
-            device=device,
-            r_aggregation=r_aggregation,
-        )
-        val_mse, val_mae, val_r2, val_avg_r, val_max_r, val_max_dim_idx = evaluate_regression_metrics(
-            model=objs.model,
-            data_loader=objs.val_loader,
-            device=device,
-            r_aggregation=r_aggregation,
-        )
-        train_max_dim_name = _resolve_dim_name(train_max_dim_idx)
-        val_max_dim_name = _resolve_dim_name(val_max_dim_idx)
-        print(
-            f"Untrained model baseline | train_mse={train_mse:.6f} | train_mae={train_mae:.6f} "
-            f"| train_r2={train_r2:.6f} "
-            f"| train_avg_r={train_avg_r:.6f} | train_max_r={train_max_r:.6f}({train_max_dim_name}) "
-            f"| val_mse={val_mse:.6f} | val_mae={val_mae:.6f} | val_r2={val_r2:.6f} "
-            f"| val_avg_r={val_avg_r:.6f} | val_max_r={val_max_r:.6f}({val_max_dim_name})"
-        )
+    y_val, trial_uid_val = collect_labels_from_loader(objs.val_loader)
+    n_val = int(y_val.shape[0])
+    random_baseline = compute_random_nn_baseline(y_val, trial_uid_val)
+    (
+        untrained_baseline_top1,
+        untrained_baseline_top5,
+        untrained_top1_count,
+        untrained_top5_count,
+        untrained_total,
+    ) = validate_nn_consistency(
+        model=objs.model,
+        val_loader=objs.val_loader,
+        device=device,
+    )
+    print(f"Random baseline (val_nn_consistency)={random_baseline:.6f} | n_val={n_val}")
+    print(
+        f"Untrained model baseline top1: {untrained_baseline_top1:.6f} ({untrained_top1_count}/{untrained_total}) "
+        f"| top5: {untrained_baseline_top5:.6f} ({untrained_top5_count}/{untrained_total})"
+    )
+    train_mse, train_mae, train_r2, train_avg_r, train_max_r, train_max_dim_idx = evaluate_regression_metrics(
+        model=objs.model,
+        data_loader=objs.train_bank_loader,
+        device=device,
+        r_aggregation=r_aggregation,
+    )
+    val_mse, val_mae, val_r2, val_avg_r, val_max_r, val_max_dim_idx = evaluate_regression_metrics(
+        model=objs.model,
+        data_loader=objs.val_loader,
+        device=device,
+        r_aggregation=r_aggregation,
+    )
+    train_max_dim_name = _resolve_dim_name(train_max_dim_idx)
+    val_max_dim_name = _resolve_dim_name(val_max_dim_idx)
+    print(
+        f"Untrained model baseline | train_mse={train_mse:.6f} | train_mae={train_mae:.6f} "
+        f"| train_r2={train_r2:.6f} "
+        f"| train_avg_r={train_avg_r:.6f} | train_max_r={train_max_r:.6f}({train_max_dim_name}) "
+        f"| val_mse={val_mse:.6f} | val_mae={val_mae:.6f} | val_r2={val_r2:.6f} "
+        f"| val_avg_r={val_avg_r:.6f} | val_max_r={val_max_r:.6f}({val_max_dim_name})"
+    )
 
     memory_bank: Optional[torch.Tensor] = None
     if objs.use_contrastive:
@@ -761,125 +730,103 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
             device=device,
         )
 
-        if "distance" in val_heads:
-            (
-                val_acc_top1,
-                val_acc_top5,
-                val_top1_count,
-                val_top5_count,
-                val_total,
-            ) = validate_nn_consistency(
-                model=val_eval_model,
-                val_loader=objs.val_loader,
-                device=device,
-            )
-            metric_history["top1"].append(float(val_acc_top1))
-            metric_history["top5"].append(float(val_acc_top5))
-            print(
-                f"Epoch {cur_epoch}/{cfg['train']['epochs']} | train_total_loss={epoch_losses.total:.6f} "
-                f"| train_contrastive_loss={epoch_losses.contrastive:.6f} "
-                f"| train_reg_loss={epoch_losses.regression:.6f} "
-                f"| top1={val_acc_top1:.6f} ({val_top1_count}/{val_total}) "
-                f"| top5={val_acc_top5:.6f} ({val_top5_count}/{val_total})"
-            )
-        else:
-            metric_history["top1"].append(np.nan)
-            metric_history["top5"].append(np.nan)
+        (
+            val_acc_top1,
+            val_acc_top5,
+            val_top1_count,
+            val_top5_count,
+            val_total,
+        ) = validate_nn_consistency(
+            model=val_eval_model,
+            val_loader=objs.val_loader,
+            device=device,
+        )
+        metric_history["top1"].append(float(val_acc_top1))
+        metric_history["top5"].append(float(val_acc_top5))
+        print(
+            f"Epoch {cur_epoch}/{cfg['train']['epochs']} | train_total_loss={epoch_losses.total:.6f} "
+            f"| train_contrastive_loss={epoch_losses.contrastive:.6f} "
+            f"| train_reg_loss={epoch_losses.regression:.6f} "
+            f"| top1={val_acc_top1:.6f} ({val_top1_count}/{val_total}) "
+            f"| top5={val_acc_top5:.6f} ({val_top5_count}/{val_total})"
+        )
 
-        if "regression" in val_heads or best_metric_name in {"avg_r", "mae", "rmse"}:
-            train_metrics = evaluate_regression_metrics_with_per_dim(
-                model=objs.model,
-                data_loader=objs.train_bank_loader,
-                device=device,
-                r_aggregation=r_aggregation,
+        train_metrics = evaluate_regression_metrics_with_per_dim(
+            model=objs.model,
+            data_loader=objs.train_bank_loader,
+            device=device,
+            r_aggregation=r_aggregation,
+        )
+        val_metrics = evaluate_regression_metrics_with_per_dim(
+            model=val_eval_model,
+            data_loader=objs.val_loader,
+            device=device,
+            r_aggregation=r_aggregation,
+        )
+        train_mse = float(cast(float, train_metrics["mse"]))
+        train_mae = float(cast(float, train_metrics["mae"]))
+        train_rmse = float(np.sqrt(train_mse))
+        train_r2 = float(cast(float, train_metrics["avg_r2"]))
+        train_avg_r = float(cast(float, train_metrics["avg_r"]))
+        train_max_r = float(cast(float, train_metrics["max_r"]))
+        train_max_dim_idx = int(cast(int, train_metrics["max_dim_idx"]))
+        val_mse = float(cast(float, val_metrics["mse"]))
+        val_mae = float(cast(float, val_metrics["mae"]))
+        val_rmse = float(np.sqrt(val_mse))
+        val_r2 = float(cast(float, val_metrics["avg_r2"]))
+        val_avg_r = float(cast(float, val_metrics["avg_r"]))
+        val_max_r = float(cast(float, val_metrics["max_r"]))
+        val_max_dim_idx = int(cast(int, val_metrics["max_dim_idx"]))
+        train_max_dim_name = _resolve_dim_name(train_max_dim_idx)
+        val_max_dim_name = _resolve_dim_name(val_max_dim_idx)
+        metric_history["train_r2"].append(float(train_r2))
+        metric_history["train_r"].append(float(train_avg_r))
+        metric_history["train_mae"].append(float(train_mae))
+        metric_history["train_rmse"].append(float(train_rmse))
+        metric_history["val_r2"].append(float(val_r2))
+        metric_history["val_r"].append(float(val_avg_r))
+        metric_history["val_mae"].append(float(val_mae))
+        metric_history["val_rmse"].append(float(val_rmse))
+        metric_history["train_r2_per_dim"].append(cast(torch.Tensor, train_metrics["r2_per_dim"]).tolist())
+        metric_history["train_r_per_dim"].append(cast(torch.Tensor, train_metrics["r_per_dim"]).tolist())
+        metric_history["val_r2_per_dim"].append(cast(torch.Tensor, val_metrics["r2_per_dim"]).tolist())
+        metric_history["val_r_per_dim"].append(cast(torch.Tensor, val_metrics["r_per_dim"]).tolist())
+        metric_history["train_invalid_r_dim_indices"].append(list(cast(List[int], train_metrics["invalid_r_dim_indices"])))
+        metric_history["train_invalid_r2_dim_indices"].append(list(cast(List[int], train_metrics["invalid_r2_dim_indices"])))
+        metric_history["val_invalid_r_dim_indices"].append(list(cast(List[int], val_metrics["invalid_r_dim_indices"])))
+        metric_history["val_invalid_r2_dim_indices"].append(list(cast(List[int], val_metrics["invalid_r2_dim_indices"])))
+        cur_best_metric_value = _metric_value(val_metrics, best_metric_name)
+        if _is_better_metric(cur_best_metric_value, best_metric_value, best_metric_name):
+            best_metric_value = cur_best_metric_value
+            best_epoch = cur_epoch
+            torch.save(
+                {
+                    "epoch": cur_epoch,
+                    "model_state": objs.model.state_dict(),
+                    "optimizer_state": objs.optimizer.state_dict(),
+                    "config": cfg,
+                    "best_metric_name": best_metric_name,
+                    "best_metric_value": best_metric_value,
+                },
+                best_ckpt_path,
             )
-            val_metrics = evaluate_regression_metrics_with_per_dim(
-                model=val_eval_model,
-                data_loader=objs.val_loader,
-                device=device,
-                r_aggregation=r_aggregation,
-            )
-            train_mse = float(cast(float, train_metrics["mse"]))
-            train_mae = float(cast(float, train_metrics["mae"]))
-            train_rmse = float(np.sqrt(train_mse))
-            train_r2 = float(cast(float, train_metrics["avg_r2"]))
-            train_avg_r = float(cast(float, train_metrics["avg_r"]))
-            train_max_r = float(cast(float, train_metrics["max_r"]))
-            train_max_dim_idx = int(cast(int, train_metrics["max_dim_idx"]))
-            val_mse = float(cast(float, val_metrics["mse"]))
-            val_mae = float(cast(float, val_metrics["mae"]))
-            val_rmse = float(np.sqrt(val_mse))
-            val_r2 = float(cast(float, val_metrics["avg_r2"]))
-            val_avg_r = float(cast(float, val_metrics["avg_r"]))
-            val_max_r = float(cast(float, val_metrics["max_r"]))
-            val_max_dim_idx = int(cast(int, val_metrics["max_dim_idx"]))
-            train_max_dim_name = _resolve_dim_name(train_max_dim_idx)
-            val_max_dim_name = _resolve_dim_name(val_max_dim_idx)
-            metric_history["train_r2"].append(float(train_r2))
-            metric_history["train_r"].append(float(train_avg_r))
-            metric_history["train_mae"].append(float(train_mae))
-            metric_history["train_rmse"].append(float(train_rmse))
-            metric_history["val_r2"].append(float(val_r2))
-            metric_history["val_r"].append(float(val_avg_r))
-            metric_history["val_mae"].append(float(val_mae))
-            metric_history["val_rmse"].append(float(val_rmse))
-            metric_history["train_r2_per_dim"].append(cast(torch.Tensor, train_metrics["r2_per_dim"]).tolist())
-            metric_history["train_r_per_dim"].append(cast(torch.Tensor, train_metrics["r_per_dim"]).tolist())
-            metric_history["val_r2_per_dim"].append(cast(torch.Tensor, val_metrics["r2_per_dim"]).tolist())
-            metric_history["val_r_per_dim"].append(cast(torch.Tensor, val_metrics["r_per_dim"]).tolist())
-            metric_history["train_invalid_r_dim_indices"].append(list(cast(List[int], train_metrics["invalid_r_dim_indices"])))
-            metric_history["train_invalid_r2_dim_indices"].append(list(cast(List[int], train_metrics["invalid_r2_dim_indices"])))
-            metric_history["val_invalid_r_dim_indices"].append(list(cast(List[int], val_metrics["invalid_r_dim_indices"])))
-            metric_history["val_invalid_r2_dim_indices"].append(list(cast(List[int], val_metrics["invalid_r2_dim_indices"])))
-            cur_best_metric_value = _metric_value(val_metrics, best_metric_name)
-            if _is_better_metric(cur_best_metric_value, best_metric_value, best_metric_name):
-                best_metric_value = cur_best_metric_value
-                best_epoch = cur_epoch
-                torch.save(
-                    {
-                        "epoch": cur_epoch,
-                        "model_state": objs.model.state_dict(),
-                        "optimizer_state": objs.optimizer.state_dict(),
-                        "config": cfg,
-                        "best_metric_name": best_metric_name,
-                        "best_metric_value": best_metric_value,
-                    },
-                    best_ckpt_path,
-                )
-            best_metric_display = (
-                f"{best_metric_value:.6f}({best_epoch})"
-                if (best_metric_value is not None and np.isfinite(best_metric_value) and best_epoch is not None)
-                else "nan(None)"
-            )
-            print(
-                f"Epoch {cur_epoch}/{cfg['train']['epochs']} | train_total_loss={epoch_losses.total:.6f} "
-                f"| train_contrastive_loss={epoch_losses.contrastive:.6f} "
-                f"| train_reg_loss={epoch_losses.regression:.6f} "
-                f"| train_mse={train_mse:.6f} | train_mae={train_mae:.6f} | train_rmse={train_rmse:.6f} "
-                f"| train_r2={train_r2:.6f} "
-                f"| train_avg_r={train_avg_r:.6f} | train_max_r={train_max_r:.6f}({train_max_dim_name}) "
-                f"| val_mse={val_mse:.6f} | val_mae={val_mae:.6f} | val_rmse={val_rmse:.6f} "
-                f"| val_r2={val_r2:.6f} | val_avg_r={val_avg_r:.6f} "
-                f"| val_max_r={val_max_r:.6f}({val_max_dim_name}) "
-                f"| best_{best_metric_name}={best_metric_display}"
-            )
-        else:
-            metric_history["train_r2"].append(np.nan)
-            metric_history["train_r"].append(np.nan)
-            metric_history["train_mae"].append(np.nan)
-            metric_history["train_rmse"].append(np.nan)
-            metric_history["val_r2"].append(np.nan)
-            metric_history["val_r"].append(np.nan)
-            metric_history["val_mae"].append(np.nan)
-            metric_history["val_rmse"].append(np.nan)
-            metric_history["train_r2_per_dim"].append([float(np.nan)] * len(EMOTION_DIM_NAMES))
-            metric_history["train_r_per_dim"].append([float(np.nan)] * len(EMOTION_DIM_NAMES))
-            metric_history["val_r2_per_dim"].append([float(np.nan)] * len(EMOTION_DIM_NAMES))
-            metric_history["val_r_per_dim"].append([float(np.nan)] * len(EMOTION_DIM_NAMES))
-            metric_history["train_invalid_r_dim_indices"].append([])
-            metric_history["train_invalid_r2_dim_indices"].append([])
-            metric_history["val_invalid_r_dim_indices"].append([])
-            metric_history["val_invalid_r2_dim_indices"].append([])
+        best_metric_display = (
+            f"{best_metric_value:.6f}({best_epoch})"
+            if (best_metric_value is not None and np.isfinite(best_metric_value) and best_epoch is not None)
+            else "nan(None)"
+        )
+        print(
+            f"Epoch {cur_epoch}/{cfg['train']['epochs']} | train_total_loss={epoch_losses.total:.6f} "
+            f"| train_contrastive_loss={epoch_losses.contrastive:.6f} "
+            f"| train_reg_loss={epoch_losses.regression:.6f} "
+            f"| train_mse={train_mse:.6f} | train_mae={train_mae:.6f} | train_rmse={train_rmse:.6f} "
+            f"| train_r2={train_r2:.6f} "
+            f"| train_avg_r={train_avg_r:.6f} | train_max_r={train_max_r:.6f}({train_max_dim_name}) "
+            f"| val_mse={val_mse:.6f} | val_mae={val_mae:.6f} | val_rmse={val_rmse:.6f} "
+            f"| val_r2={val_r2:.6f} | val_avg_r={val_avg_r:.6f} "
+            f"| val_max_r={val_max_r:.6f}({val_max_dim_name}) "
+            f"| best_{best_metric_name}={best_metric_display}"
+        )
 
         if (cur_epoch % ckpt_save_interval == 0) or (cur_epoch == total_epochs):
             ckpt_path = os.path.join(save_dir, f"epoch_{cur_epoch}.pt")
@@ -953,28 +900,27 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
             )
             test_summary_lines.append(regression_summary_line)
             print(regression_summary_line)
-            if "distance" in val_heads:
-                (
-                    test_acc_top1,
-                    test_acc_top5,
-                    test_top1_count,
-                    test_top5_count,
-                    test_total,
-                ) = validate_nn_consistency(
-                    model=test_eval_model,
-                    val_loader=objs.test_loader,
-                    device=device,
-                )
-                metric_history["test_top1"] = float(test_acc_top1)
-                metric_history["test_top5"] = float(test_acc_top5)
-                test_summary_metrics["test_top1"] = float(test_acc_top1)
-                test_summary_metrics["test_top5"] = float(test_acc_top5)
-                distance_summary_line = (
-                    f"Best epoch={best_epoch} | test_top1={test_acc_top1:.6f} ({test_top1_count}/{test_total}) "
-                    f"| test_top5={test_acc_top5:.6f} ({test_top5_count}/{test_total})"
-                )
-                test_summary_lines.append(distance_summary_line)
-                print(distance_summary_line)
+            (
+                test_acc_top1,
+                test_acc_top5,
+                test_top1_count,
+                test_top5_count,
+                test_total,
+            ) = validate_nn_consistency(
+                model=test_eval_model,
+                val_loader=objs.test_loader,
+                device=device,
+            )
+            metric_history["test_top1"] = float(test_acc_top1)
+            metric_history["test_top5"] = float(test_acc_top5)
+            test_summary_metrics["test_top1"] = float(test_acc_top1)
+            test_summary_metrics["test_top5"] = float(test_acc_top5)
+            distance_summary_line = (
+                f"Best epoch={best_epoch} | test_top1={test_acc_top1:.6f} ({test_top1_count}/{test_total}) "
+                f"| test_top5={test_acc_top5:.6f} ({test_top5_count}/{test_total})"
+            )
+            test_summary_lines.append(distance_summary_line)
+            print(distance_summary_line)
 
     save_metric_history(metric_cache_path, metric_history)
     if curve_enabled:
@@ -983,8 +929,3 @@ def run_training_from_config(cfg: Dict, data_context: Optional[PreparedData] = N
         for curve_path in saved_curve_paths:
             print(f"[Curve] saved: {curve_path}")
     return {"summary_lines": test_summary_lines, "summary_metrics": test_summary_metrics}
-
-
-def run_training(config_path: str) -> Dict[str, Any]:
-    cfg = load_config(config_path)
-    return run_training_from_config(cfg)

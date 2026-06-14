@@ -238,14 +238,12 @@ def compute_regression_metrics_from_outputs(
 
     if r_aggregation == "pooled":
         r_per_dim = _compute_pearson_r_per_dim(y_true=y_true, y_pred=y_pred)
-    elif r_aggregation == "per_subject_mean":
+    else:
         r_per_dim = _compute_subject_mean_pearson_r_per_dim(
             y_true=y_true,
             y_pred=y_pred,
             sub_id=sub_id,
         )
-    else:
-        raise ValueError(f"Unsupported val.r_aggregation: {r_aggregation}")
 
     y_true_centered = y_true - y_mean
     y_true_energy = torch.sum(y_true_centered ** 2, dim=0)
@@ -402,7 +400,7 @@ def evaluate_regression_metrics_with_per_dim(
 
 
 def get_val_heads(cfg: Dict) -> List[Literal["distance", "regression"]]:
-    val_head = str(cfg.get("val", {}).get("head", "distance")).lower()
+    val_head = str(cfg.get("val", {}).get("head", "distance")).strip().lower()
     if val_head == "both":
         return ["distance", "regression"]
     if val_head == "regression":

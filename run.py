@@ -1,10 +1,9 @@
 import os
-import subprocess
-import sys
 
 import yaml
 
 from src.engine import load_config
+from training_runner import RunStrategy, run_training_pipeline
 
 
 BASE_DIR = os.path.dirname(__file__)
@@ -15,13 +14,13 @@ def get_ckpt_dir_name(cfg: dict) -> str:
     return os.path.basename(os.path.normpath(str(cfg["train"]["ckpt_dir"])))
 
 
-def apply_ckpt_name_rules(cfg: dict, ckpt_name: str) -> str:
+def apply_ckpt_name_rules(cfg: dict, ckpt_name: str) -> RunStrategy:
     if "csub" in ckpt_name:
         cfg["split"]["strategy"] = "cross_subject"
-        train_script = "train_loso.py"
+        run_strategy = "loso"
     else:
         cfg["split"]["strategy"] = "within_subject"
-        train_script = "train.py"
+        run_strategy = "within_subject"
 
     if "wo_norm" in ckpt_name:
         cfg["data"]["normalize_by_subject"] = False
@@ -45,7 +44,7 @@ def apply_ckpt_name_rules(cfg: dict, ckpt_name: str) -> str:
     else:
         cfg["val"]["r_aggregation"] = "pooled"
 
-    return train_script
+    return run_strategy
 
 
 def save_config(cfg: dict) -> None:
@@ -56,12 +55,12 @@ def save_config(cfg: dict) -> None:
 def main() -> None:
     cfg = load_config(CONFIG_PATH)
     ckpt_name = get_ckpt_dir_name(cfg)
-    train_script = apply_ckpt_name_rules(cfg, ckpt_name)
+    run_strategy = apply_ckpt_name_rules(cfg, ckpt_name)
     save_config(cfg)
     print(f"[AutoConfig] ckpt_dir name: {ckpt_name}")
     print(f"[AutoConfig] saved config: {CONFIG_PATH}")
-    print(f"[AutoConfig] running: {train_script}")
-    subprocess.run([sys.executable, os.path.join(BASE_DIR, train_script)], cwd=BASE_DIR, check=True)
+    print(f"[AutoConfig] running: {run_strategy}")
+    run_training_pipeline(cfg, run_strategy)
 
 
 if __name__ == "__main__":
