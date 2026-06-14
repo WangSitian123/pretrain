@@ -28,7 +28,7 @@ sub_1.h5
 
 - `data.h5_dir`：H5 数据根目录。
 - `data.h5_glob`：H5 文件匹配模式，例如 `sub_*_de.h5`。
-- `data.normalize_by_subject`：是否在数据进入模型前做被试内 z-score 归一化。`within_subject` 策略下，每个被试的归一化统计量只由该被试训练样本计算，并应用到该被试的训练、验证和测试样本。`cross_subject` 策略下，验证/测试被试不在训练集中，因此沿用当前实现，使用各自被试的全部样本计算归一化统计量，这属于 transductive normalization。
+- `data.normalize_by_subject`：是否在数据进入模型前做被试内 z-score 归一化。`within_subject` 策略下，训练集和验证集使用该被试训练样本计算归一化统计量，测试集使用该被试训练样本和验证样本共同计算归一化统计量。`cross_subject` 策略下，验证/测试被试不在训练集中，因此沿用当前实现，使用各自被试的全部样本计算归一化统计量，这属于 transductive normalization。
 
 ## split
 

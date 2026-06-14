@@ -487,16 +487,24 @@ def build_dataloaders_and_pairs(
             excluded_sample_indices=test_support_sample_idx,
         )
 
-    x_for_model = loaded.x
+    x_train_val_for_model = loaded.x
+    x_test_for_model = loaded.x
     if bool(cfg["data"].get("normalize_by_subject", True)):
         if split_strategy == "cross_subject":
-            stats_sample_idx = np.arange(loaded.x.shape[0], dtype=np.int64)
+            train_val_stats_sample_idx = np.arange(loaded.x.shape[0], dtype=np.int64)
+            test_stats_sample_idx = train_val_stats_sample_idx
         else:
-            stats_sample_idx = train_sample_idx
-        x_for_model = normalize_x_by_subject(
+            train_val_stats_sample_idx = train_sample_idx
+            test_stats_sample_idx = np.concatenate([train_sample_idx, val_sample_idx])
+        x_train_val_for_model = normalize_x_by_subject(
             x=loaded.x,
             sub_id=loaded.sub_id,
-            stats_sample_idx=stats_sample_idx,
+            stats_sample_idx=train_val_stats_sample_idx,
+        )
+        x_test_for_model = normalize_x_by_subject(
+            x=loaded.x,
+            sub_id=loaded.sub_id,
+            stats_sample_idx=test_stats_sample_idx,
         )
 
     pair_sets: Optional[PairSets] = None
@@ -527,7 +535,7 @@ def build_dataloaders_and_pairs(
     test_pool_local_index = np.arange(len(test_pool_sample_idx), dtype=np.int64)
 
     train_ds = EEGDataset(
-        x=x_for_model,
+        x=x_train_val_for_model,
         y=loaded.y,
         sub_id=loaded.sub_id,
         day_id=loaded.day_id,
@@ -536,7 +544,7 @@ def build_dataloaders_and_pairs(
         local_index=train_local_index,
     )
     val_ds = EEGDataset(
-        x=x_for_model,
+        x=x_train_val_for_model,
         y=loaded.y,
         sub_id=loaded.sub_id,
         day_id=loaded.day_id,
@@ -545,7 +553,7 @@ def build_dataloaders_and_pairs(
         local_index=val_local_index,
     )
     test_ds = EEGDataset(
-        x=x_for_model,
+        x=x_test_for_model,
         y=loaded.y,
         sub_id=loaded.sub_id,
         day_id=loaded.day_id,
@@ -554,7 +562,7 @@ def build_dataloaders_and_pairs(
         local_index=test_local_index,
     )
     val_support_ds = EEGDataset(
-        x=x_for_model,
+        x=x_train_val_for_model,
         y=loaded.y,
         sub_id=loaded.sub_id,
         day_id=loaded.day_id,
@@ -563,7 +571,7 @@ def build_dataloaders_and_pairs(
         local_index=val_support_local_index,
     )
     test_support_ds = EEGDataset(
-        x=x_for_model,
+        x=x_test_for_model,
         y=loaded.y,
         sub_id=loaded.sub_id,
         day_id=loaded.day_id,
@@ -572,7 +580,7 @@ def build_dataloaders_and_pairs(
         local_index=test_support_local_index,
     )
     val_pool_ds = EEGDataset(
-        x=x_for_model,
+        x=x_train_val_for_model,
         y=loaded.y,
         sub_id=loaded.sub_id,
         day_id=loaded.day_id,
@@ -581,7 +589,7 @@ def build_dataloaders_and_pairs(
         local_index=val_pool_local_index,
     )
     test_pool_ds = EEGDataset(
-        x=x_for_model,
+        x=x_test_for_model,
         y=loaded.y,
         sub_id=loaded.sub_id,
         day_id=loaded.day_id,
