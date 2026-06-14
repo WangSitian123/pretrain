@@ -1,12 +1,12 @@
 from openpyxl import load_workbook
 
 
-START_ROW = 75
-END_ROW = 87
+START_ROW = 27
+END_ROW = 34
 REMOVE_TEXT = ""
-APPEND_TEXT = "_mean_csub"
+APPEND_TEXT = "_mean"
 
-WORKBOOK_PATH = "result_local.xlsx"
+WORKBOOK_PATH = "result.xlsx"
 P_COLUMN = 16
 
 

@@ -1,12 +1,12 @@
-'''recover_loso_result_from_terminal_logs'''
+'''recover_result_from_terminal_logs'''
 
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 
-LOSO_AVERAGE_METRIC_NAMES = (
+TARGET_METRIC_NAMES = (
     "test_mse",
     "test_mae",
     "test_rmse",
@@ -35,17 +35,22 @@ TARGET_RESULT_ROWS = "2,5,8-12"
 DRY_RUN = False
 
 FLOAT_PATTERN = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|[-+]?(?:nan|inf)"
-SUBJECT_PATTERN = re.compile(r"\[LOSO\]\s+leave subject\s+(\d+)")
+SUMMARY_PREFIX_PATTERNS: Dict[str, re.Pattern[str]] = {
+    "loso": re.compile(r"\[LOSO Average\]\s*(.*)"),
+    "within_subject": re.compile(r"\[Summary Metrics\]\s*(.*)"),
+}
 METRIC_PATTERNS = {
     metric_name: re.compile(rf"{metric_name}=({FLOAT_PATTERN})", re.IGNORECASE)
-    for metric_name in LOSO_AVERAGE_METRIC_NAMES
+    for metric_name in TARGET_METRIC_NAMES
 }
+RunStrategy = Literal["loso", "within_subject"]
 
 
 @dataclass
 class ParsedLog:
     config_name: str
-    fold_metrics: Dict[int, Dict[str, float]]
+    run_strategy: RunStrategy
+    final_metrics: Optional[Dict[str, float]]
     errors: List[str]
 
 
@@ -112,56 +117,57 @@ def parse_metric_line(line: str) -> Dict[str, float]:
     return metrics
 
 
-def parse_log_file(log_path: str) -> ParsedLog:
+def infer_run_strategy(config_name: str) -> RunStrategy:
+    if "csub" in config_name:
+        return "loso"
+    return "within_subject"
+
+
+def parse_log_file(log_path: str, run_strategy: RunStrategy) -> ParsedLog:
     config_name = os.path.splitext(os.path.basename(log_path))[0]
-    fold_metrics: Dict[int, Dict[str, float]] = {}
     errors: List[str] = []
-    current_subject_id: Optional[int] = None
+    final_metrics: Optional[Dict[str, float]] = None
+    summary_pattern = SUMMARY_PREFIX_PATTERNS[run_strategy]
 
     with open(log_path, "r", encoding="utf-8") as log_file:
         for line_number, line in enumerate(log_file, start=1):
-            subject_match = SUBJECT_PATTERN.search(line)
-            if subject_match is not None:
-                current_subject_id = int(subject_match.group(1))
-                fold_metrics.setdefault(current_subject_id, {})
+            summary_match = summary_pattern.search(line)
+            if summary_match is None:
                 continue
 
-            if "Best epoch=" not in line:
-                continue
-
-            metrics = parse_metric_line(line)
+            metrics = parse_metric_line(summary_match.group(1))
             if not metrics:
+                errors.append(
+                    f"line {line_number}: found {run_strategy} summary marker but no target metrics were parsed"
+                )
                 continue
-            if current_subject_id is None:
-                errors.append(f"line {line_number}: found summary metrics before any LOSO subject marker")
-                continue
 
-            fold_metrics.setdefault(current_subject_id, {}).update(metrics)
+            final_metrics = metrics
 
-    return ParsedLog(config_name=config_name, fold_metrics=fold_metrics, errors=errors)
+    return ParsedLog(
+        config_name=config_name,
+        run_strategy=run_strategy,
+        final_metrics=final_metrics,
+        errors=errors,
+    )
 
 
-def validate_and_average(parsed_log: ParsedLog) -> Tuple[Optional[Dict[str, float]], List[str]]:
+def validate_final_metrics(parsed_log: ParsedLog) -> Tuple[Optional[Dict[str, float]], List[str]]:
     errors = list(parsed_log.errors)
-    if not parsed_log.fold_metrics:
-        errors.append("no LOSO fold metrics found")
+    if parsed_log.final_metrics is None:
+        errors.append(f"no {parsed_log.run_strategy} terminal summary metrics found")
         return None, errors
 
-    for subject_id in sorted(parsed_log.fold_metrics):
-        metrics = parsed_log.fold_metrics[subject_id]
-        missing_metrics = [name for name in LOSO_AVERAGE_METRIC_NAMES if name not in metrics]
-        if missing_metrics:
-            errors.append(f"subject {subject_id} missing metrics: {missing_metrics}")
-
-    if errors:
+    missing_metrics = [name for name in TARGET_METRIC_NAMES if name not in parsed_log.final_metrics]
+    if missing_metrics:
+        errors.append(f"missing metrics: {missing_metrics}")
         return None, errors
 
-    averaged_metrics: Dict[str, float] = {}
-    fold_count = len(parsed_log.fold_metrics)
-    for metric_name in LOSO_AVERAGE_METRIC_NAMES:
-        metric_sum = sum(metrics[metric_name] for metrics in parsed_log.fold_metrics.values())
-        averaged_metrics[metric_name] = metric_sum / fold_count
-    return averaged_metrics, []
+    final_metrics = {
+        metric_name: float(parsed_log.final_metrics[metric_name])
+        for metric_name in TARGET_METRIC_NAMES
+    }
+    return final_metrics, []
 
 
 def get_row_config_name(ws: Any, row_idx: int) -> Tuple[Optional[str], Optional[str]]:
@@ -202,9 +208,10 @@ def build_recovery_results(row_indices: List[int], ws: Any, log_dir: str) -> Tup
             print(f"[Skip] row {row_idx} {config_name}: {log_error}")
             continue
 
-        parsed_log = parse_log_file(log_path)
-        averaged_metrics, errors = validate_and_average(parsed_log)
-        if averaged_metrics is None:
+        run_strategy = infer_run_strategy(config_name)
+        parsed_log = parse_log_file(log_path, run_strategy)
+        final_metrics, errors = validate_final_metrics(parsed_log)
+        if final_metrics is None:
             reason = "; ".join(errors)
             skipped_rows.append(RowSkip(row_idx=row_idx, reason=reason))
             print(f"[Skip] row {row_idx} {config_name}: {reason}")
@@ -214,7 +221,7 @@ def build_recovery_results(row_indices: List[int], ws: Any, log_dir: str) -> Tup
             RecoveryResult(
                 config_name=config_name,
                 row_idx=row_idx,
-                averaged_metrics=averaged_metrics,
+                averaged_metrics=final_metrics,
             )
         )
 
@@ -222,7 +229,7 @@ def build_recovery_results(row_indices: List[int], ws: Any, log_dir: str) -> Tup
 
 
 def format_metrics(metrics: Dict[str, float]) -> str:
-    ordered_parts = [f"{name}={metrics[name]:.6f}" for name in LOSO_AVERAGE_METRIC_NAMES]
+    ordered_parts = [f"{name}={metrics[name]:.6f}" for name in TARGET_METRIC_NAMES]
     return ", ".join(ordered_parts)
 
 
@@ -232,7 +239,7 @@ def write_recovery_results(xlsx_path: str, recovery_results: List[RecoveryResult
     wb = load_workbook(xlsx_path)
     ws = wb.active
     for result in recovery_results:
-        for metric_name in LOSO_AVERAGE_METRIC_NAMES:
+        for metric_name in TARGET_METRIC_NAMES:
             column_idx = RESULT_METRIC_COLUMNS[metric_name]
             ws.cell(result.row_idx, column_idx).value = float(result.averaged_metrics[metric_name])
     if not dry_run:
