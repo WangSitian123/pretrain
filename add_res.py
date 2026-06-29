@@ -17,6 +17,7 @@ TARGET_METRIC_NAMES = (
     "test_top5",
 )
 
+RESULT_BEST_EPOCH_COLUMN = 13
 RESULT_CONFIG_COLUMN = 16
 RESULT_METRIC_COLUMNS: Dict[str, int] = {
     "test_avg_r": 7,
@@ -35,6 +36,7 @@ TARGET_RESULT_ROWS = "2,5,8-12"
 DRY_RUN = False
 
 FLOAT_PATTERN = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|[-+]?(?:nan|inf)"
+BEST_EPOCH_PATTERN = re.compile(rf"best_epoch=({FLOAT_PATTERN})", re.IGNORECASE)
 SUMMARY_PREFIX_PATTERNS: Dict[str, re.Pattern[str]] = {
     "loso": re.compile(r"\[LOSO Average\]\s*(.*)"),
     "within_subject": re.compile(r"\[Summary Metrics\]\s*(.*)"),
@@ -51,6 +53,7 @@ class ParsedLog:
     config_name: str
     run_strategy: RunStrategy
     final_metrics: Optional[Dict[str, float]]
+    best_epoch: Optional[int]
     errors: List[str]
 
 
@@ -59,6 +62,8 @@ class RecoveryResult:
     config_name: str
     row_idx: int
     averaged_metrics: Dict[str, float]
+    run_strategy: RunStrategy
+    best_epoch: Optional[int]
 
 
 @dataclass
@@ -127,6 +132,7 @@ def parse_log_file(log_path: str, run_strategy: RunStrategy) -> ParsedLog:
     config_name = os.path.splitext(os.path.basename(log_path))[0]
     errors: List[str] = []
     final_metrics: Optional[Dict[str, float]] = None
+    best_epoch: Optional[int] = None
     summary_pattern = SUMMARY_PREFIX_PATTERNS[run_strategy]
 
     with open(log_path, "r", encoding="utf-8") as log_file:
@@ -144,30 +150,46 @@ def parse_log_file(log_path: str, run_strategy: RunStrategy) -> ParsedLog:
 
             final_metrics = metrics
 
+            if run_strategy == "within_subject":
+                best_epoch_match = BEST_EPOCH_PATTERN.search(line)
+                if best_epoch_match is None:
+                    errors.append(f"line {line_number}: within_subject summary line missing best epoch")
+                else:
+                    best_epoch = int(float(best_epoch_match.group(1)))
+
     return ParsedLog(
         config_name=config_name,
         run_strategy=run_strategy,
         final_metrics=final_metrics,
+        best_epoch=best_epoch,
         errors=errors,
     )
 
 
-def validate_final_metrics(parsed_log: ParsedLog) -> Tuple[Optional[Dict[str, float]], List[str]]:
+def validate_final_metrics(
+    parsed_log: ParsedLog,
+) -> Tuple[Optional[Dict[str, float]], Optional[int], List[str]]:
     errors = list(parsed_log.errors)
     if parsed_log.final_metrics is None:
         errors.append(f"no {parsed_log.run_strategy} terminal summary metrics found")
-        return None, errors
+        return None, None, errors
 
     missing_metrics = [name for name in TARGET_METRIC_NAMES if name not in parsed_log.final_metrics]
     if missing_metrics:
         errors.append(f"missing metrics: {missing_metrics}")
-        return None, errors
+        return None, None, errors
+
+    if parsed_log.run_strategy == "within_subject":
+        if parsed_log.best_epoch is None:
+            errors.append("missing best epoch")
+        if errors:
+            return None, None, errors
 
     final_metrics = {
         metric_name: float(parsed_log.final_metrics[metric_name])
         for metric_name in TARGET_METRIC_NAMES
     }
-    return final_metrics, []
+    return final_metrics, parsed_log.best_epoch, []
 
 
 def get_row_config_name(ws: Any, row_idx: int) -> Tuple[Optional[str], Optional[str]]:
@@ -210,7 +232,7 @@ def build_recovery_results(row_indices: List[int], ws: Any, log_dir: str) -> Tup
 
         run_strategy = infer_run_strategy(config_name)
         parsed_log = parse_log_file(log_path, run_strategy)
-        final_metrics, errors = validate_final_metrics(parsed_log)
+        final_metrics, best_epoch, errors = validate_final_metrics(parsed_log)
         if final_metrics is None:
             reason = "; ".join(errors)
             skipped_rows.append(RowSkip(row_idx=row_idx, reason=reason))
@@ -222,14 +244,20 @@ def build_recovery_results(row_indices: List[int], ws: Any, log_dir: str) -> Tup
                 config_name=config_name,
                 row_idx=row_idx,
                 averaged_metrics=final_metrics,
+                run_strategy=run_strategy,
+                best_epoch=best_epoch,
             )
         )
 
     return recovery_results, skipped_rows
 
 
-def format_metrics(metrics: Dict[str, float]) -> str:
-    ordered_parts = [f"{name}={metrics[name]:.6f}" for name in TARGET_METRIC_NAMES]
+def format_metrics(result: RecoveryResult) -> str:
+    ordered_parts = []
+    for name in TARGET_METRIC_NAMES:
+        ordered_parts.append(f"{name}={result.averaged_metrics[name]:.6f}")
+    if result.run_strategy == "within_subject" and result.best_epoch is not None:
+        ordered_parts.append(f"best_epoch={result.best_epoch}")
     return ", ".join(ordered_parts)
 
 
@@ -242,6 +270,8 @@ def write_recovery_results(xlsx_path: str, recovery_results: List[RecoveryResult
         for metric_name in TARGET_METRIC_NAMES:
             column_idx = RESULT_METRIC_COLUMNS[metric_name]
             ws.cell(result.row_idx, column_idx).value = float(result.averaged_metrics[metric_name])
+        if result.run_strategy == "within_subject" and result.best_epoch is not None:
+            ws.cell(result.row_idx, RESULT_BEST_EPOCH_COLUMN).value = int(result.best_epoch)
     if not dry_run:
         wb.save(xlsx_path)
     wb.close()
@@ -267,7 +297,7 @@ def main() -> int:
     wb.close()
 
     for result in recovery_results:
-        print(f"[Ready] row {result.row_idx} {result.config_name}: {format_metrics(result.averaged_metrics)}")
+        print(f"[Ready] row {result.row_idx} {result.config_name}: {format_metrics(result)}")
 
     if recovery_results:
         write_recovery_results(xlsx_path, recovery_results, dry_run=DRY_RUN)
